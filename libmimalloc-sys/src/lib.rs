@@ -1,6 +1,15 @@
 #![no_std]
 // Copyright 2019 Octavian Oncescu
 
+//! Raw FFI bindings to the mimalloc allocator (v3.5.0).
+//!
+//! The core allocation entry points used by the global allocator live here;
+//! enable the `extended` feature for the complete v3.5.0 API surface (heaps,
+//! theaps, arenas, subprocesses, options, statistics, ...).
+//!
+//! Upstream sources: <https://github.com/microsoft/mimalloc> (pinned at v3.5.0
+//! via the `libmimalloc-sys/c_src/mimalloc` submodule).
+
 use core::ffi::c_void;
 
 extern crate libc;
@@ -9,6 +18,9 @@ extern crate libc;
 mod extended;
 #[cfg(feature = "extended")]
 pub use extended::*;
+
+/// The mimalloc release tracked by this crate (`major*10000 + minor*100 + patch`).
+pub const MI_MALLOC_VERSION: u32 = 30_500;
 
 extern "C" {
     /// Allocate zero-initialized `size` bytes.

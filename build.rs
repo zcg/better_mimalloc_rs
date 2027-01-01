@@ -8,13 +8,8 @@ enum ValueKind {
     I64,
 }
 
-fn parse_bool(name: &str) -> Option<bool> {
-    let raw = match env::var(name) {
-        Ok(value) => value,
-        Err(_) => return None,
-    };
-    let value = raw.trim().to_ascii_lowercase();
-    match value.as_str() {
+fn parse_bool(name: &str, raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
         _ => panic!(
@@ -24,65 +19,108 @@ fn parse_bool(name: &str) -> Option<bool> {
     }
 }
 
-fn parse_i64(name: &str) -> Option<i64> {
-    let raw = match env::var(name) {
-        Ok(value) => value,
-        Err(_) => return None,
-    };
-    Some(
-        raw.trim()
-            .parse::<i64>()
-            .ok()
-            .unwrap_or_else(|| panic!("{}", format!("{name} must be an integer (got '{raw}')"))),
-    )
+fn parse_i64(name: &str, raw: &str) -> i64 {
+    raw.trim()
+        .parse::<i64>()
+        .ok()
+        .unwrap_or_else(|| panic!("{}", format!("{name} must be an integer (got '{raw}')")))
 }
 
+/// Curated build-time knobs. Each `MIMALLOC_CFG_X` environment variable feeds
+/// the generated `BUILD_X` constant (an `Option` that is `None` when unset).
+const KNOBS: &[(&str, &str, ValueKind)] = &[
+    (
+        "MIMALLOC_CFG_ARENA_EAGER_COMMIT",
+        "BUILD_ARENA_EAGER_COMMIT",
+        ValueKind::I64,
+    ),
+    (
+        "MIMALLOC_CFG_PURGE_DECOMMITS",
+        "BUILD_PURGE_DECOMMITS",
+        ValueKind::Bool,
+    ),
+    (
+        "MIMALLOC_CFG_PURGE_DELAY",
+        "BUILD_PURGE_DELAY",
+        ValueKind::I64,
+    ),
+    (
+        "MIMALLOC_CFG_ARENA_PURGE_MULT",
+        "BUILD_ARENA_PURGE_MULT",
+        ValueKind::I64,
+    ),
+    (
+        "MIMALLOC_CFG_GENERIC_COLLECT",
+        "BUILD_GENERIC_COLLECT",
+        ValueKind::I64,
+    ),
+    ("MIMALLOC_CFG_ALLOW_THP", "BUILD_ALLOW_THP", ValueKind::Bool),
+];
+
 fn main() {
-    let entries: &[(&str, &str, ValueKind)] = &[
-        (
-            "MIMALLOC_CFG_EAGER_COMMIT",
-            "BUILD_EAGER_COMMIT",
-            ValueKind::Bool,
-        ),
-        (
-            "MIMALLOC_CFG_EAGER_COMMIT_DELAY",
-            "BUILD_EAGER_COMMIT_DELAY",
-            ValueKind::I64,
-        ),
-        (
-            "MIMALLOC_CFG_ARENA_EAGER_COMMIT",
-            "BUILD_ARENA_EAGER_COMMIT",
-            ValueKind::I64,
-        ),
-        (
-            "MIMALLOC_CFG_PURGE_DECOMMITS",
-            "BUILD_PURGE_DECOMMITS",
-            ValueKind::Bool,
-        ),
-        (
-            "MIMALLOC_CFG_PURGE_DELAY",
-            "BUILD_PURGE_DELAY",
-            ValueKind::I64,
-        ),
-        (
-            "MIMALLOC_CFG_ARENA_PURGE_MULT",
-            "BUILD_ARENA_PURGE_MULT",
-            ValueKind::I64,
-        ),
-        (
-            "MIMALLOC_CFG_PURGE_EXTEND_DELAY",
-            "BUILD_PURGE_EXTEND_DELAY",
-            ValueKind::I64,
-        ),
-        (
-            "MIMALLOC_CFG_GENERIC_COLLECT",
-            "BUILD_GENERIC_COLLECT",
-            ValueKind::I64,
-        ),
+    // Every option name understood by `config::option_from_name` (minus the
+    // curated KNOBS above). These MUST be declared unconditionally below:
+    // conditionally emitting `rerun-if-env-changed` lines makes cargo blind to
+    // variables being *set later*, silently caching a stale configuration.
+    const EXTRA_OPTION_NAMES: &[&str] = &[
+        "SHOW_ERRORS",
+        "SHOW_STATS",
+        "VERBOSE",
+        "EAGER_REGION_COMMIT",
+        "RESET_DECOMMITS",
+        "ALLOW_LARGE_OS_PAGES",
+        "LARGE_OS_PAGES",
+        "RESERVE_HUGE_OS_PAGES",
+        "RESERVE_HUGE_OS_PAGES_AT",
+        "RESERVE_OS_MEMORY",
+        "RESET_DELAY",
+        "USE_NUMA_NODES",
+        "DISALLOW_OS_ALLOC",
+        "LIMIT_OS_ALLOC",
+        "OS_TAG",
+        "MAX_ERRORS",
+        "MAX_WARNINGS",
+        "DESTROY_ON_EXIT",
+        "ARENA_RESERVE",
+        "DISALLOW_ARENA_ALLOC",
+        "RETRY_ON_OOM",
+        "GUARDED_MIN",
+        "GUARDED_MAX",
+        "GUARDED_PRECISE",
+        "GUARDED_SAMPLE_RATE",
+        "GUARDED_SAMPLE_SEED",
+        "PAGE_RECLAIM_ON_FREE",
+        "PAGE_FULL_RETAIN",
+        "PAGE_MAX_CANDIDATES",
+        "MAX_VABITS",
+        "PAGEMAP_COMMIT",
+        "PAGE_COMMIT_ON_DEMAND",
+        "PAGE_MAX_RECLAIM",
+        "PAGE_CROSS_THREAD_MAX_RECLAIM",
+        "MINIMAL_PURGE_SIZE",
+        "ARENA_MAX_OBJECT_SIZE",
+        "ARENA_IS_NUMA_LOCAL",
+        "EAGER_COMMIT",
+        "EAGER_COMMIT_DELAY",
+        "PURGE_EXTEND_DELAY",
     ];
 
-    for (env_name, _, _) in entries {
+    // Declare tracking for every supported variable, whether or not it is set.
+    for name in EXTRA_OPTION_NAMES {
+        println!("cargo:rerun-if-env-changed=MIMALLOC_CFG_{name}");
+    }
+    for (env_name, _, _) in KNOBS {
         println!("cargo:rerun-if-env-changed={env_name}");
+    }
+
+    // Collect the extra (non-knob) options that are actually set.
+    let mut extra: Vec<(&str, String)> = Vec::new();
+    for name in EXTRA_OPTION_NAMES {
+        let env_name = format!("MIMALLOC_CFG_{name}");
+        if let Ok(value) = env::var(&env_name) {
+            let option = name.to_ascii_lowercase();
+            extra.push((Box::leak(option.into_boxed_str()), value));
+        }
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
@@ -91,25 +129,45 @@ fn main() {
     let mut output = String::new();
     output.push_str("// @generated by build.rs. Do not edit.\n");
 
-    for (env_name, const_name, kind) in entries {
+    for (env_name, const_name, kind) in KNOBS {
+        let raw = match env::var(env_name) {
+            Ok(value) => value,
+            Err(_) => {
+                let ty = match kind {
+                    ValueKind::Bool => "bool",
+                    ValueKind::I64 => "i64",
+                };
+                output.push_str(&format!("pub const {const_name}: Option<{ty}> = None;\n"));
+                continue;
+            }
+        };
         let rendered = match kind {
-            ValueKind::Bool => match parse_bool(env_name) {
-                Some(value) => format!("Some({})", value),
-                None => "None".to_string(),
-            },
-            ValueKind::I64 => match parse_i64(env_name) {
-                Some(value) => format!("Some({})", value),
-                None => "None".to_string(),
-            },
+            // parse_bool only returns None when the variable is unset, which
+            // cannot happen here (we matched on `env::var` above).
+            ValueKind::Bool => format!("Some({})", parse_bool(env_name, &raw).unwrap_or(true)),
+            ValueKind::I64 => format!("Some({})", parse_i64(env_name, &raw)),
         };
-
         let ty = match kind {
-            ValueKind::Bool => "Option<bool>",
-            ValueKind::I64 => "Option<i64>",
+            ValueKind::Bool => "bool",
+            ValueKind::I64 => "i64",
         };
-
-        output.push_str(&format!("pub const {const_name}: {ty} = {rendered};\n"));
+        output.push_str(&format!(
+            "pub const {const_name}: Option<{ty}> = {rendered};\n"
+        ));
     }
+
+    output.push_str("pub const BUILD_EXTRA_OPTIONS: &[(&str, i64)] = &[\n");
+    for (option, value) in &extra {
+        let parsed = if matches!(value.to_ascii_lowercase().as_str(), "true" | "on" | "yes") {
+            1
+        } else if matches!(value.to_ascii_lowercase().as_str(), "false" | "off" | "no") {
+            0
+        } else {
+            parse_i64("MIMALLOC_CFG option", value)
+        };
+        output.push_str(&format!("    (\"{}\", {parsed}),\n", option));
+    }
+    output.push_str("];\n");
 
     fs::write(&dest, output).expect("failed to write mimalloc_config.rs");
 }

@@ -1,6 +1,6 @@
 [package]
 name = "better_mimalloc_rs"
-version = "0.1.2"
+version = "0.2.0"
 authors = [
     "Octavian Oncescu <octavonce@gmail.com>",
     "Vincent Rouillé <vincent@speedy37.fr>",
@@ -9,7 +9,7 @@ authors = [
 edition = "2018"
 keywords = ["mimalloc", "allocator", "rss", "tuning", "performance"]
 categories = ["memory-management", "api-bindings"]
-description = "A mimalloc wrapper that exposes tuning knobs and tracks the dev branch"
+description = "A mimalloc (v3.5.0) wrapper that exposes tuning knobs and the full v3 API surface"
 license = "MIT"
 readme = "README.md"
 build = "build.rs"
@@ -17,6 +17,7 @@ repository = "https://github.com/acking-you/better_mimalloc_rs"
 homepage = "https://github.com/acking-you/better_mimalloc_rs"
 documentation = "https://docs.rs/better_mimalloc_rs"
 exclude = [
+    "/ref",
     "/libmimalloc-sys/c_src/mimalloc/bin",
     "/libmimalloc-sys/c_src/mimalloc/cmake",
     "/libmimalloc-sys/c_src/mimalloc/contrib",
@@ -28,7 +29,15 @@ exclude = [
 ]
 
 [dependencies]
-better_mimalloc_sys = { path = "libmimalloc-sys", version = "0.1.2", default-features = false, package = "better_mimalloc_sys" }
+better_mimalloc_sys = { path = "libmimalloc-sys", version = "0.2.0", default-features = false }
+
+[workspace]
+members = [
+    "libmimalloc-sys",
+    "libmimalloc-sys/sys-test",
+    "test-override-with-dylib",
+]
+exclude = ["ref"]
 
 [features]
 default = []
@@ -38,5 +47,13 @@ debug = ["better_mimalloc_sys/debug"]
 debug_in_debug = ["better_mimalloc_sys/debug_in_debug"]
 local_dynamic_tls = ["better_mimalloc_sys/local_dynamic_tls"]
 no_thp = ["better_mimalloc_sys/no_thp"]
+win_direct_tls = ["better_mimalloc_sys/win_direct_tls"]
 extended = ["better_mimalloc_sys/extended"]
 config = ["extended"]
+# Kept as an alias: since v3.5.0 the arena API is part of `extended`.
+arena = ["extended"]
+# Nightly-only implementation of the unstable `core::alloc::Allocator` trait.
+nightly_allocator_api = ["extended"]
+
+[package.metadata.docs.rs]
+features = ["extended", "config", "arena"]

@@ -17,7 +17,7 @@ fn resolve_mimalloc_root() -> PathBuf {
     }
 
     panic!(
-        "mimalloc source not found. Set MIMALLOC_SRC or run `git submodule update --init --recursive` to populate c_src/mimalloc (https://github.com/acking-you/mimalloc)."
+        "mimalloc source not found. Set MIMALLOC_SRC or run `git submodule update --init --recursive` to populate c_src/mimalloc (https://github.com/microsoft/mimalloc, pinned to v3.5.0)."
     );
 }
 
@@ -67,16 +67,37 @@ fn main() {
 
     build.include(&include_dir);
     build.include(&src_dir);
-    build.file(&static_file);
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("target_os not defined!");
     let target_family = env::var("CARGO_CFG_TARGET_FAMILY").expect("target_family not defined!");
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_vendor = env::var("CARGO_CFG_TARGET_VENDOR").expect("target_vendor not defined!");
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").expect("target_arch not defined!");
 
     if target_family != "windows" {
         build.flag("-Wno-error=date-time");
     }
+
+    if target_env == "msvc" {
+        // mimalloc v3 expects the MSVC/clang-cl build to use the C++ atomics path.
+        // We compile a tiny C++ wrapper translation unit that includes `static.c`
+        // so the whole library is built as C++17 (with `/Zc:__cplusplus` so that
+        // `__cplusplus` is reported correctly).
+        build.cpp(true);
+        build.std("c++17");
+        build.flag_if_supported("/Zc:__cplusplus");
+
+        let wrapper =
+            PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set")).join("mimalloc-static.cc");
+        let include = static_file.to_string_lossy().replace('\\', "/");
+        fs::write(&wrapper, format!("#include \"{include}\"\n"))
+            .expect("failed to write mimalloc C++ wrapper");
+        build.file(wrapper);
+    } else {
+        build.file(&static_file);
+    }
+
+    let compiler = build.get_compiler();
 
     if env::var_os("CARGO_FEATURE_OVERRIDE").is_some() {
         // Overriding malloc is only available on windows in shared mode, but we
@@ -88,10 +109,17 @@ fn main() {
             build.define("MI_OSX_ZONE", Some("1"));
             build.define("MI_OSX_INTERPOSE", Some("1"));
         }
+        if !compiler.is_like_msvc() {
+            build.flag_if_supported("-fno-builtin-malloc");
+        }
     }
 
     if env::var_os("CARGO_FEATURE_SECURE").is_some() {
         build.define("MI_SECURE", "4");
+    }
+
+    if target_os == "windows" && env::var_os("CARGO_FEATURE_WIN_DIRECT_TLS").is_some() {
+        build.define("MI_WIN_DIRECT_TLS", "1");
     }
 
     let dynamic_tls = env::var("CARGO_FEATURE_LOCAL_DYNAMIC_TLS").is_ok();
@@ -110,18 +138,21 @@ fn main() {
         build.define("MI_NO_THP", "1");
     }
 
+    let cargo_debug = env::var("DEBUG")
+        .map(|value| value == "true" || value == "1")
+        .unwrap_or(false);
     if env::var_os("CARGO_FEATURE_DEBUG").is_some()
-        || (env::var_os("CARGO_FEATURE_DEBUG_IN_DEBUG").is_some() && cfg!(debug_assertions))
+        || (env::var_os("CARGO_FEATURE_DEBUG_IN_DEBUG").is_some() && cargo_debug)
     {
-        build.define("MI_DEBUG", "2");
+        build.define("MI_DEBUG", "3");
         build.define("MI_SHOW_ERRORS", "1");
     } else {
-        // Remove heavy debug assertions etc
+        // Remove heavy debug assertions etc.
         build.define("MI_DEBUG", "0");
-    }
-
-    if build.get_compiler().is_like_msvc() {
-        build.cpp(true);
+        if !cargo_debug {
+            build.define("MI_BUILD_RELEASE", None);
+            build.define("NDEBUG", None);
+        }
     }
 
     build.compile("mimalloc");
@@ -137,7 +168,7 @@ fn main() {
 
     // Link with libs needed on Windows
     if target_os == "windows" {
-        // https://github.com/microsoft/mimalloc/blob/af21001f7a65eafb8fb16460b018ebf9d75e2ad8/CMakeLists.txt#L487
+        // https://github.com/microsoft/mimalloc/blob/v3.5.0/CMakeLists.txt (`mi_libraries`)
         let libs = ["psapi", "shell32", "user32", "advapi32", "bcrypt"];
 
         for lib in libs {

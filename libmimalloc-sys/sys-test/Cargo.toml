@@ -1,14 +1,14 @@
 [package]
-name = "libmimalloc-sys-test"
+name = "better_mimalloc_sys_test"
 version = "0.1.0"
 authors = ["Thom Chiovoloni <tchiovoloni@mozilla.com>"]
 edition = "2018"
-description = "Bindings test for libmimalloc-sys"
+description = "Bindings test for better_mimalloc_sys"
 license = "MIT"
 publish = false
 
 [dependencies]
-better_mimalloc_sys = { path = "..", package = "better_mimalloc_sys" }
+better_mimalloc_sys = { path = ".." }
 libc = "0.2"
 
 [build-dependencies]
@@ -17,3 +17,6 @@ ctest2 = "0.4"
 [features]
 secure = ["better_mimalloc_sys/secure"]
 extended = ["better_mimalloc_sys/extended"]
+arena = ["better_mimalloc_sys/arena"]
+config = ["better_mimalloc_sys/extended"]
+override = ["better_mimalloc_sys/override"]

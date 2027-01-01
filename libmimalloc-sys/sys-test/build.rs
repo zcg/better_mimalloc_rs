@@ -1,27 +1,7 @@
 use std::env;
-use std::path::Path;
-use std::path::PathBuf;
-
-fn resolve_mimalloc_include() -> PathBuf {
-    if let Ok(root) = env::var("MIMALLOC_SRC") {
-        return PathBuf::from(root).join("include");
-    }
-
-    let cargo_manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let manifest_dir = Path::new(cargo_manifest_dir);
-
-    let flat_root = manifest_dir.join("../c_src/mimalloc/include");
-    if flat_root.is_dir() {
-        return flat_root;
-    }
-
-    panic!(
-        "mimalloc source not found. Set MIMALLOC_SRC or run `git submodule update --init --recursive` to populate c_src/mimalloc (https://github.com/acking-you/mimalloc)."
-    );
-}
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=MIMALLOC_SRC");
+    let cargo_manifest_dir = env!("CARGO_MANIFEST_DIR");
     let secure = if env::var("CARGO_FEATURE_SECURE").is_ok() {
         Some("secure")
     } else {
@@ -32,32 +12,41 @@ fn main() {
     } else {
         None
     };
-    let mut cfg = ctest2::TestGenerator::new();
-    let include_dir = resolve_mimalloc_include();
 
+    let mut cfg = ctest2::TestGenerator::new();
     cfg.header("mimalloc.h")
-        .include(include_dir)
+        .include(format!("{cargo_manifest_dir}/../c_src/mimalloc/include"))
         .cfg("feature", secure)
         .cfg("feature", extended)
         .fn_cname(|rust, link_name| link_name.unwrap_or(rust).to_string())
         // ignore whether or not the option enum is signed.
         .skip_signededness(|c| c.ends_with("_t") || c.ends_with("_e"))
+        // Compatibility aliases that exist only on the Rust side (upstream
+        // v3 only has the `mi_option_deprecated_*` names for these).
+        .skip_const(|name| {
+            matches!(
+                name,
+                "mi_option_eager_commit"
+                    | "mi_option_eager_commit_delay"
+                    | "mi_option_purge_extend_delay"
+            )
+        })
         .type_name(|ty, _is_struct, _is_union| {
             match ty {
-                // Special cases. We do this to avoid having both
-                // `mi_blah_{s,e}` and `mi_blah_t`.
+                // Special cases. We do this to avoid having to also export
+                // `mi_blah_s` typedefs from Rust.
                 "mi_heap_area_t" => "struct mi_heap_area_s".into(),
                 "mi_heap_t" => "struct mi_heap_s".into(),
-                "mi_options_t" => "enum mi_options_e".into(),
+                "mi_theap_t" => "struct mi_theap_s".into(),
+                // The Rust binding names the commit callback without the `_t`
+                // suffix; map it onto the C typedef (must precede the generic
+                // `_fun` rule below).
+                "mi_commit_fun" => "mi_commit_fun_t*".into(),
+                // Our wide-char alias maps onto the platform `wchar_t`
+                // (16-bit on Windows, 32-bit elsewhere — same as `u16`/`u32`).
+                "c_wchar_t" => "wchar_t".into(),
 
-                // This also works but requires we export `mi_heap_s` and similar
-                // in addition, so we just hardcode the above.
-
-                // t if t.ends_with("_s") => format!("struct {}", t),
-                // t if t.ends_with("_e") => format!("enum {}", t),
-                // t if t.ends_with("_t") => t.to_string(),
-
-                // mimalloc defines it's callbacks with the pointer at the
+                // mimalloc defines its callbacks with the pointer at the
                 // location of use, e.g. `typedef ret mi_some_fun(a0 x, a1 y);`
                 // and then uses `mi_some_fun *arg` as argument types, which
                 // appears to upset ctest, which would prefer function pointers
@@ -67,6 +56,10 @@ fn main() {
                 t => t.to_string(),
             }
         });
+
+    // The JSON statistics entry points live in `mimalloc-stats.h` in v3.
+    cfg.header("mimalloc-stats.h")
+        .include(format!("{cargo_manifest_dir}/../c_src/mimalloc/include"));
 
     cfg.generate("../src/lib.rs", "all.rs");
 }

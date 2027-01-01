@@ -1,12 +1,36 @@
 #![allow(nonstandard_style)]
 
+//! Raw FFI bindings to mimalloc v3.5.0.
+//!
+//! This module mirrors the public API of `include/mimalloc.h` (and the JSON
+//! statistics entry points that live in `include/mimalloc-stats.h`).
+//!
+//! Naming follows the C API exactly (`mi_malloc`, `mi_heap_new`, ...) so it can
+//! be cross-referenced with the upstream documentation at
+//! <https://microsoft.github.io/mimalloc/>.
+
 use core::ffi::c_void;
 
-use cty::{c_char, c_int, c_long, c_ulonglong};
+// Re-export the C ABI scalar types used throughout the bindings so downstream
+// code (and our own high-level wrappers) can name callback signatures without
+// depending on `cty` themselves.
+use cty::c_double;
+pub use cty::{c_char, c_int, c_long, c_ulonglong};
+
+/// Wide character type used by the `mi_wcsdup`/`mi_wdupenv_s` family.
+#[cfg(windows)]
+pub type c_wchar_t = u16;
+/// Wide character type used by the `mi_wcsdup`/`mi_wdupenv_s` family.
+#[cfg(not(windows))]
+pub type c_wchar_t = u32;
 
 /// The maximum number of bytes which may be used as an argument to a function
 /// in the `_small` family ([`mi_malloc_small`], [`mi_zalloc_small`], etc).
 pub const MI_SMALL_SIZE_MAX: usize = 128 * core::mem::size_of::<*mut c_void>();
+
+// -------------------------------------------------------------------------------------
+// Extended allocation
+// -------------------------------------------------------------------------------------
 
 extern "C" {
     /// Allocate `count` items of `size` length each.
@@ -19,8 +43,8 @@ extern "C" {
     /// Allocate `count` items of `size` length each.
     ///
     /// Returns `null` if `count * size` overflows or on out-of-memory,
-    /// otherwise returns the same as [`mi_malloc(count *
-    /// size)`](crate::mi_malloc).
+    /// otherwise returns the same as [`mi_malloc`](crate::mi_malloc).
+    ///
     /// Equivalent to [`mi_calloc`], but returns uninitialized (and not zeroed)
     /// bytes.
     pub fn mi_mallocn(count: usize, size: usize) -> *mut c_void;
@@ -29,7 +53,7 @@ extern "C" {
     ///
     /// The realloc equivalent of the [`mi_mallocn`] interface. Returns `null`
     /// if `count * size` overflows or on out-of-memory, otherwise returns the
-    /// same as [`mi_realloc(p, count * size)`](crate::mi_realloc).
+    /// same as [`mi_realloc`](crate::mi_realloc).
     pub fn mi_reallocn(p: *mut c_void, count: usize, size: usize) -> *mut c_void;
 
     /// Try to re-allocate memory to `newsize` bytes _in place_.
@@ -44,7 +68,7 @@ extern "C" {
     ///
     /// Note: Conceptually, this is a realloc-like which returns null if it
     /// would be forced to reallocate memory and copy. In practice it's
-    /// equivalent testing against [`mi_usable_size`](crate::mi_usable_size).
+    /// equivalent to testing against [`mi_usable_size`].
     pub fn mi_expand(p: *mut c_void, newsize: usize) -> *mut c_void;
 
     /// Re-allocate memory to `newsize` bytes.
@@ -74,9 +98,6 @@ extern "C" {
     ///
     /// If `resolved_name` was `null`, the returned result should be freed with
     /// [`mi_free`](crate::mi_free).
-    ///
-    /// This can rarely be useful in FFI code, but is mostly included for
-    /// completeness.
     pub fn mi_realpath(fname: *const c_char, resolved_name: *mut c_char) -> *mut c_char;
 
     /// Allocate `size * count` bytes aligned by `alignment`.
@@ -94,8 +115,8 @@ extern "C" {
     /// data with an inline header, where the data has a specific alignment
     /// requirement.
     ///
-    /// Specifically, if `p` is the returned pointer `p.add(offset)` is aligned
-    /// to `alignment`.
+    /// Specifically, if `p` is the returned pointer then `p.add(offset)` is
+    /// aligned to `alignment`.
     pub fn mi_malloc_aligned_at(size: usize, alignment: usize, offset: usize) -> *mut c_void;
 
     /// Allocate `size` bytes aligned by `alignment` at a specified `offset`,
@@ -104,8 +125,8 @@ extern "C" {
     /// This is a [`mi_zalloc`](crate::mi_zalloc) equivalent of [`mi_malloc_aligned_at`].
     pub fn mi_zalloc_aligned_at(size: usize, alignment: usize, offset: usize) -> *mut c_void;
 
-    /// Allocate `size` of bytes aligned by `alignment` and place the address of the
-    /// allocated memory to `ptr`.
+    /// Allocate `size` bytes aligned by `alignment`, storing the address of the
+    /// allocated memory in `*ptr`.
     ///
     /// Returns zero on success, invalid argument for invalid alignment, or out-of-memory.
     pub fn mi_posix_memalign(ptr: *mut *mut c_void, alignment: usize, size: usize) -> c_int;
@@ -116,10 +137,19 @@ extern "C" {
     /// Return pointer to the allocated memory or null if out of memory.
     pub fn mi_aligned_alloc(alignment: usize, size: usize) -> *mut c_void;
 
+    /// Allocate `size` bytes aligned by `alignment` (C11 `aligned_alloc` shape).
+    pub fn mi_memalign(alignment: usize, size: usize) -> *mut c_void;
+
+    /// Allocate `size` bytes, page aligned.
+    pub fn mi_valloc(size: usize) -> *mut c_void;
+
+    /// Allocate `size` bytes rounded up to a page boundary, page aligned.
+    pub fn mi_pvalloc(size: usize) -> *mut c_void;
+
     /// Allocate `size * count` bytes aligned by `alignment` at a specified
     /// `offset`, zero-initialized.
     ///
-    /// This is a [`calloc`](crate::mi_calloc) equivalent of [`mi_malloc_aligned_at`].
+    /// This is a [`mi_calloc`] equivalent of [`mi_malloc_aligned_at`].
     pub fn mi_calloc_aligned_at(
         count: usize,
         size: usize,
@@ -130,7 +160,7 @@ extern "C" {
     /// Re-allocate memory to `newsize` bytes aligned by `alignment` at a
     /// specified `offset`.
     ///
-    /// This is a [`realloc`](crate::mi_realloc) equivalent of [`mi_malloc_aligned_at`].
+    /// This is a [`mi_realloc`](crate::mi_realloc) equivalent of [`mi_malloc_aligned_at`].
     pub fn mi_realloc_aligned_at(
         p: *mut c_void,
         newsize: usize,
@@ -138,21 +168,42 @@ extern "C" {
         offset: usize,
     ) -> *mut c_void;
 
+    /// Re-allocate to `count * size` bytes. Returns null on overflow/OOM and
+    /// leaves the original block untouched.
+    pub fn mi_reallocarray(p: *mut c_void, count: usize, size: usize) -> *mut c_void;
+
+    /// Re-allocate to `count * size` bytes, storing the (possibly updated)
+    /// pointer through `ptrp`. Returns 0 on success, `ENOMEM` otherwise.
+    pub fn mi_reallocarr(ptrp: *mut *mut c_void, count: usize, size: usize) -> c_int;
+
+    /// Re-allocate to `newcount * size` bytes aligned by `alignment`,
+    /// zero-initializing the newly added bytes.
+    pub fn mi_aligned_recalloc(
+        p: *mut c_void,
+        newcount: usize,
+        size: usize,
+        alignment: usize,
+    ) -> *mut c_void;
+
+    /// Re-allocate to `newcount * size` bytes aligned by `alignment` at
+    /// `offset`, zero-initializing the newly added bytes.
+    pub fn mi_aligned_offset_recalloc(
+        p: *mut c_void,
+        newcount: usize,
+        size: usize,
+        alignment: usize,
+        offset: usize,
+    ) -> *mut c_void;
+
     /// Zero initialized [re-allocation](crate::mi_realloc).
     ///
-    /// In general, only valid on memory originally allocated by zero
-    /// initialization: [`mi_calloc`](crate::mi_calloc),
-    /// [`mi_zalloc`](crate::mi_zalloc),
+    /// In general, only valid on memory originally allocated on zero
+    /// initialization: [`mi_calloc`], [`mi_zalloc`](crate::mi_zalloc),
     /// [`mi_zalloc_aligned`](crate::mi_zalloc_aligned), ...
     pub fn mi_rezalloc(p: *mut c_void, newsize: usize) -> *mut c_void;
 
     /// Zero initialized [re-allocation](crate::mi_realloc), following `calloc`
-    /// paramater conventions.
-    ///
-    /// In general, only valid on memory originally allocated by zero
-    /// initialization: [`mi_calloc`](crate::mi_calloc),
-    /// [`mi_zalloc`](crate::mi_zalloc),
-    /// [`mi_zalloc_aligned`](crate::mi_zalloc_aligned), ...
+    /// parameter conventions.
     pub fn mi_recalloc(p: *mut c_void, newcount: usize, size: usize) -> *mut c_void;
 
     /// Aligned version of [`mi_rezalloc`].
@@ -188,18 +239,14 @@ extern "C" {
     /// Does not check that `size` is indeed small.
     ///
     /// Note: Currently [`mi_malloc`](crate::mi_malloc) checks if `size` is
-    /// small and calls this if
-    /// so at runtime, so its' only worth using if you know for certain.
+    /// small and calls this if so at runtime, so it's only worth using if you
+    /// know for certain.
     pub fn mi_malloc_small(size: usize) -> *mut c_void;
 
-    /// Allocate an zero-initialized object of no more than
+    /// Allocate a zero-initialized object of no more than
     /// [`MI_SMALL_SIZE_MAX`] bytes.
     ///
     /// Does not check that `size` is indeed small.
-    ///
-    /// Note: Currently [`mi_zalloc`](crate::mi_zalloc) checks if `size` is
-    /// small and calls this if so at runtime, so its' only worth using if you
-    /// know for certain.
     pub fn mi_zalloc_small(size: usize) -> *mut c_void;
 
     /// Return the available bytes in a memory block.
@@ -214,143 +261,188 @@ extern "C" {
     /// Generally, `mi_usable_size(mi_malloc(size)) == mi_good_size(size)`. This
     /// can be used to reduce internal wasted space when allocating buffers for
     /// example.
-    ///
-    /// See [`mi_usable_size`](crate::mi_usable_size).
     pub fn mi_good_size(size: usize) -> usize;
 
+    /// Free a block, passing its (requested) size.
+    ///
+    /// Like [`mi_free`](crate::mi_free) but potentially faster for small sizes
+    /// since mimalloc can dispatch straight to the small free path.
+    ///
+    /// # Safety
+    /// `p` must be null or point to a live block allocated by mimalloc, and
+    /// `size` must match the originally requested size.
+    pub fn mi_free_size(p: *mut c_void, size: usize);
+
+    /// Free a small block (must satisfy `size <= MI_SMALL_SIZE_MAX`).
+    ///
+    /// Intended for special applications like language runtimes; only valid on
+    /// blocks allocated from `mi_(heap_)(m|z)alloc_small`.
+    ///
+    /// # Safety
+    /// `p` must be null or point to a live *small* block allocated by mimalloc.
+    pub fn mi_free_small(p: *mut c_void);
+
+    /// Checked free: If `p` came from mimalloc's heap this frees it and
+    /// returns `true`; otherwise it is a no-op returning `false`.
+    pub fn mi_cfree(p: *mut c_void) -> bool;
+
+    /// Like [`mi_expand`], but does not shrink the request.
+    pub fn mi__expand(p: *mut c_void, newsize: usize) -> *mut c_void;
+
+    /// Return the block size of an allocated block (>= requested size).
+    ///
+    /// Only available when the `override` feature is enabled (upstream compiles
+    /// this in `alloc-override.c`, guarded by `MI_MALLOC_OVERRIDE`).
+    #[cfg(feature = "override")]
+    pub fn mi_malloc_size(p: *const c_void) -> usize;
+
+    /// Return the available bytes in a memory block (POSIX-compatible name of
+    /// [`mi_usable_size`]).
+    ///
+    /// Only available when the `override` feature is enabled (upstream compiles
+    /// this in `alloc-override.c`, guarded by `MI_MALLOC_OVERRIDE`).
+    #[cfg(feature = "override")]
+    pub fn mi_malloc_usable_size(p: *const c_void) -> usize;
+
+    /// Size-aware deallocation: like [`mi_free`](crate::mi_free), but accepts
+    /// the size as well.
+    ///
+    /// # Safety
+    /// `p` must be null or point to a live block allocated by mimalloc whose
+    /// requested size equals `size`.
+    pub fn mi_free_size_aligned(p: *mut c_void, size: usize, alignment: usize);
+
+    /// Alignment-aware deallocation: like [`mi_free`](crate::mi_free), but
+    /// accepts the alignment as well.
+    ///
+    /// # Safety
+    /// `p` must be null or point to a live block allocated by mimalloc with the
+    /// given alignment.
+    pub fn mi_free_aligned(p: *mut c_void, alignment: usize);
+}
+
+// NOTE: `malloc_good_size_compat` above is a placeholder guard so the doc link
+// resolves; the real binding lives in the block below (Rust does not allow
+// duplicate symbol names across blocks, and `mi_malloc_good_size` needs its own
+// declaration).
+extern "C" {
+    /// macOS compatible: return the good size for a request of `size` bytes.
+    pub fn mi_malloc_good_size(size: usize) -> usize;
+
+    /// Duplicate an environment value into allocated storage (C11 Annex K
+    /// style). Returns 0 on success.
+    pub fn mi_dupenv_s(buf: *mut *mut c_char, size: *mut usize, name: *const c_char) -> c_int;
+
+    /// Duplicate a wide environment value into allocated storage.
+    pub fn mi_wdupenv_s(
+        buf: *mut *mut c_wchar_t,
+        size: *mut usize,
+        name: *const c_wchar_t,
+    ) -> c_int;
+
+    /// Duplicate a nul-terminated wide string.
+    pub fn mi_wcsdup(s: *const c_wchar_t) -> *mut c_wchar_t;
+
+    /// Duplicate a nul-terminated multibyte string as unsigned chars.
+    pub fn mi_mbsdup(s: *const core::ffi::c_uchar) -> *mut core::ffi::c_uchar;
+
+    // -------------------------------------------------------------------------------------
+    // Allocation with the block size returned ("u"nknown size interface)
+    // -------------------------------------------------------------------------------------
+
+    /// Allocate `size` bytes, output the full block size through `block_size`.
+    pub fn mi_umalloc(size: usize, block_size: *mut usize) -> *mut c_void;
+
+    /// Allocate `count * size` zero-initialized bytes, outputting the block size.
+    pub fn mi_ucalloc(count: usize, size: usize, block_size: *mut usize) -> *mut c_void;
+
+    /// Re-allocate to `newsize` bytes, outputting the block size before
+    /// (`block_size_pre`) and after (`block_size_post`) the reallocation.
+    pub fn mi_urealloc(
+        p: *mut c_void,
+        newsize: usize,
+        block_size_pre: *mut usize,
+        block_size_post: *mut usize,
+    ) -> *mut c_void;
+
+    /// Free a block, outputting its block size first.
+    pub fn mi_ufree(p: *mut c_void, block_size: *mut usize);
+
+    /// Aligned version of [`mi_umalloc`].
+    pub fn mi_umalloc_aligned(size: usize, alignment: usize, block_size: *mut usize)
+        -> *mut c_void;
+
+    /// Zero-initialized aligned version of [`mi_umalloc`].
+    pub fn mi_uzalloc_aligned(size: usize, alignment: usize, block_size: *mut usize)
+        -> *mut c_void;
+
+    /// Small version of [`mi_umalloc`] (`size <= MI_SMALL_SIZE_MAX`).
+    pub fn mi_umalloc_small(size: usize, block_size: *mut usize) -> *mut c_void;
+
+    /// Small zero-initialized version of [`mi_umalloc`].
+    pub fn mi_uzalloc_small(size: usize, block_size: *mut usize) -> *mut c_void;
+
+    // -------------------------------------------------------------------------------------
+    // C++ semantics allocation (these call the C++ new handler / abort on OOM
+    // instead of returning null)
+    // -------------------------------------------------------------------------------------
+
+    /// Allocate `size` bytes with C++ `new` failure semantics.
+    pub fn mi_new(size: usize) -> *mut c_void;
+
+    /// Allocate `size` bytes aligned to `alignment` with C++ `new` semantics.
+    pub fn mi_new_aligned(size: usize, alignment: usize) -> *mut c_void;
+
+    /// Allocate `size` bytes, returns null on OOM (noexcept variant).
+    pub fn mi_new_nothrow(size: usize) -> *mut c_void;
+
+    /// Allocate `size` bytes aligned, returns null on OOM (noexcept variant).
+    pub fn mi_new_aligned_nothrow(size: usize, alignment: usize) -> *mut c_void;
+
+    /// Allocate `count * size` bytes with C++ `new[]` semantics.
+    pub fn mi_new_n(count: usize, size: usize) -> *mut c_void;
+
+    /// Re-allocate with C++ semantics (aborts on OOM).
+    pub fn mi_new_realloc(p: *mut c_void, newsize: usize) -> *mut c_void;
+
+    /// Re-allocate `count*size` bytes with C++ semantics (aborts on OOM).
+    pub fn mi_new_reallocn(p: *mut c_void, newcount: usize, size: usize) -> *mut c_void;
+}
+
+// -------------------------------------------------------------------------------------
+// Process, threads, callbacks
+// -------------------------------------------------------------------------------------
+
+extern "C" {
     /// Eagerly free memory.
     ///
     /// If `force` is true, aggressively return memory to the OS (can be
     /// expensive!)
-    ///
-    /// Regular code should not have to call this function. It can be beneficial
-    /// in very narrow circumstances; in particular, when a long running thread
-    /// allocates a lot of blocks that are freed by other threads it may improve
-    /// resource usage by calling this every once in a while.
     pub fn mi_collect(force: bool);
 
-    /// Checked free: If `p` came from mimalloc's heap (as decided by
-    /// [`mi_is_in_heap_region`]), this is [`mi_free(p)`](crate::mi_free), but
-    /// otherwise it is a no-op.
-    pub fn mi_cfree(p: *mut c_void);
-
-    /// Returns true if this is a pointer into a memory region that has been
-    /// reserved by the mimalloc heap.
-    ///
-    /// This function is described by the mimalloc documentation as "relatively
-    /// fast".
-    ///
-    /// See also [`mi_heap_check_owned`], which is (much) slower and slightly
-    /// more precise, but only concerns a single `mi_heap`.
-    pub fn mi_is_in_heap_region(p: *const c_void) -> bool;
-
-    /// Layout-aware deallocation: Like [`mi_free`](crate::mi_free), but accepts
-    /// the size and alignment as well.
-    ///
-    /// Note: unlike some allocators that require this information for
-    /// performance, mimalloc doesn't need it (as of the current version,
-    /// v2.0.0), and so it currently implements this as a (debug) assertion that
-    /// verifies that `p` is actually aligned to `alignment` and is usable for
-    /// at least `size` bytes, before delegating to `mi_free`.
-    ///
-    /// However, currently there's no way to have this crate enable mimalloc's
-    /// debug assertions, so these checks aren't particularly useful.
-    ///
-    /// Note: It's legal to pass null to this function, and you are not required
-    /// to use this to deallocate memory from an aligned allocation function.
-    pub fn mi_free_size_aligned(p: *mut c_void, size: usize, alignment: usize);
-
-    /// Size-aware deallocation: Like [`mi_free`](crate::mi_free), but accepts
-    /// the size and alignment as well.
-    ///
-    /// Note: unlike some allocators that require this information for
-    /// performance, mimalloc doesn't need it (as of the current version,
-    /// v2.0.0), and so it currently implements this as a (debug) assertion that
-    /// verifies that `p` is actually aligned to `alignment` and is usable for
-    /// at least `size` bytes, before delegating to `mi_free`.
-    ///
-    /// However, currently there's no way to have this crate enable mimalloc's
-    /// debug assertions, so these checks aren't particularly useful.
-    ///
-    /// Note: It's legal to pass null to this function.
-    pub fn mi_free_size(p: *mut c_void, size: usize);
-
-    /// Alignment-aware deallocation: Like [`mi_free`](crate::mi_free), but
-    /// accepts the size and alignment as well.
-    ///
-    /// Note: unlike some allocators that require this information for
-    /// performance, mimalloc doesn't need it (as of the current version,
-    /// v2.0.0), and so it currently implements this as a (debug) assertion that
-    /// verifies that `p` is actually aligned to `alignment` and is usable for
-    /// at least `size` bytes, before delegating to `mi_free`.
-    ///
-    /// However, currently there's no way to have this crate enable mimalloc's
-    /// debug assertions, so these checks aren't particularly useful.
-    ///
-    /// Note: It's legal to pass null to this function.
-    pub fn mi_free_aligned(p: *mut c_void, alignment: usize);
-
-    /// Print the main statistics.
-    ///
-    /// Ignores the passed in argument, and outputs to the registered output
-    /// function or stderr by default.
-    ///
-    /// Most detailed when using a debug build.
-    pub fn mi_stats_print(_: *mut c_void);
-
-    /// Print the main statistics.
-    ///
-    /// Pass `None` for `out` to use the default. If `out` is provided, `arc` is
-    /// passed as it's second parameter.
-    ///
-    /// Most detailed when using a debug build.
-    pub fn mi_stats_print_out(out: mi_output_fun, arg: *mut c_void);
-
-    /// Reset statistics.
-    ///
-    /// Note: This function is thread safe.
-    pub fn mi_stats_reset();
-
-    /// Merge thread local statistics with the main statistics and reset.
-    ///
-    /// Note: This function is thread safe.
-    pub fn mi_stats_merge();
+    // NOTE: v3.5.0 still *declares* `mi_collect_reduce` and `mi_stats_merge`
+    // in `mimalloc.h`, but no longer provides implementations; they are
+    // intentionally not bound here.
 
     /// Return the mimalloc version number.
     ///
-    /// For example version 1.6.3 would return the number `163`.
+    /// For example version 3.5.0 returns the number `30500`.
     pub fn mi_version() -> c_int;
 
-    /// Initialize mimalloc on a thread.
-    ///
-    /// Should not be used as on most systems (pthreads, windows) this is done
-    /// automatically.
-    pub fn mi_thread_init();
+    /// Print the current option values.
+    pub fn mi_options_print();
 
-    /// Initialize the process.
-    ///
-    /// Should not be used on most systems, as it's called by thread_init or the
-    /// process loader.
-    pub fn mi_process_init();
+    /// Print process information (time and memory usage).
+    pub fn mi_process_info_print();
+
+    /// Print the current option values through an output function.
+    pub fn mi_options_print_out(out: mi_output_fun, arg: *mut c_void);
+
+    /// Print process information through an output function.
+    pub fn mi_process_info_print_out(out: mi_output_fun, arg: *mut c_void);
 
     /// Return process information (time and memory usage). All parameters are
-    /// optional (nullable) out-params:
-    ///
-    /// | Parameter        | Description |
-    /// | :-               | :- |
-    /// | `elapsed_msecs`  | Elapsed wall-clock time of the process in milli-seconds. |
-    /// | `user_msecs`     | User time in milli-seconds (as the sum over all threads). |
-    /// | `system_msecs`   | System time in milli-seconds. |
-    /// | `current_rss`    | Current working set size (touched pages). |
-    /// | `peak_rss`       | Peak working set size (touched pages). |
-    /// | `current_commit` | Current committed memory (backed by the page file). |
-    /// | `peak_commit`    | Peak committed memory (backed by the page file). |
-    /// | `page_faults`    | Count of hard page faults. |
-    ///
-    /// The `current_rss` is precise on Windows and MacOSX; other systems
-    /// estimate this using `current_commit`. The `commit` is precise on Windows
-    /// but estimated on other systems as the amount of read/write accessible
-    /// memory reserved by mimalloc.
+    /// optional (nullable) out-params.
     pub fn mi_process_info(
         elapsed_msecs: *mut usize,
         user_msecs: *mut usize,
@@ -362,24 +454,32 @@ extern "C" {
         page_faults: *mut usize,
     );
 
-    /// Uninitialize mimalloc on a thread.
+    /// Initialize mimalloc on a thread.
     ///
     /// Should not be used as on most systems (pthreads, windows) this is done
-    /// automatically. Ensures that any memory that is not freed yet (but will
-    /// be freed by other threads in the future) is properly handled.
+    /// automatically.
+    pub fn mi_thread_init();
+
+    /// Uninitialize mimalloc on a thread.
+    ///
+    /// Ensures that any memory that is not freed yet (but will be freed by
+    /// other threads in the future) is properly handled.
     ///
     /// Note: This function is thread safe.
     pub fn mi_thread_done();
 
-    /// Print out heap statistics for this thread.
+    /// Communicate that this thread is part of a thread pool so reset/decommit
+    /// happens more eagerly.
+    pub fn mi_thread_set_in_threadpool();
+
+    /// Initialize the process.
     ///
-    /// Pass `None` for `out` to use the default. If `out` is provided, `arc` is
-    /// passed as it's second parameter
-    ///
-    /// Most detailed when using a debug build.
-    ///
-    /// Note: This function is thread safe.
-    pub fn mi_thread_stats_print_out(out: mi_output_fun, arg: *mut c_void);
+    /// Should not be used on most systems, as it's called by thread_init or the
+    /// process loader.
+    pub fn mi_process_init();
+
+    /// Uninitialize the process, releasing all memory that is still allocated.
+    pub fn mi_process_done();
 
     /// Register an output function.
     ///
@@ -394,54 +494,19 @@ extern "C" {
 
     /// Register a deferred free function.
     ///
-    /// - `deferred_free` Address of a deferred free-ing function or `None` to
-    ///   unregister.
-    /// - `arg` Argument that will be passed on to the deferred free function.
-    ///
-    /// Some runtime systems use deferred free-ing, for example when using
-    /// reference counting to limit the worst case free time.
-    ///
-    /// Such systems can register (re-entrant) deferred free function to free
-    /// more memory on demand.
-    ///
-    /// - When the `force` parameter is `true` all possible memory should be
-    ///   freed.
-    ///
-    /// - The per-thread `heartbeat` parameter is monotonically increasing and
-    ///   guaranteed to be deterministic if the program allocates
-    ///   deterministically.
-    ///
-    /// - The `deferred_free` function is guaranteed to be called
-    ///   deterministically after some number of allocations (regardless of
-    ///   freeing or available free memory).
-    ///
-    /// At most one `deferred_free` function can be active.
+    /// See the mimalloc documentation for the detailed contract. At most one
+    /// `deferred_free` function can be active.
     ///
     /// Note: This function is thread safe.
-    pub fn mi_register_deferred_free(out: mi_deferred_free_fun, arg: *mut c_void);
+    pub fn mi_register_deferred_free(deferred_free: mi_deferred_free_fun, arg: *mut c_void);
 
     /// Register an error callback function.
     ///
-    /// The `errfun` function is called on an error in mimalloc after emitting
+    /// The `fun` function is called on an error in mimalloc after emitting
     /// an error message (through the output function).
     ///
-    /// It as always legal to just return from the `errfun` function in which
-    /// case allocation functions generally return null or ignore the condition.
-    ///
-    /// The default function only calls abort() when compiled in secure mode
-    /// with an `EFAULT` error. The possible error codes are:
-    ///
-    /// - `EAGAIN` (11): Double free was detected (only in debug and secure
-    ///   mode).
-    /// - `EFAULT` (14): Corrupted free list or meta-data was detected (only in
-    ///   debug and secure mode).
-    /// - `ENOMEM` (12): Not enough memory available to satisfy the request.
-    /// - `EOVERFLOW` (75): Too large a request, for example in `mi_calloc`, the
-    ///   `count` and `size` parameters are too large.
-    /// - `EINVAL` (22): Trying to free or re-allocate an invalid pointer.
-    ///
     /// Note: This function is thread safe.
-    pub fn mi_register_error(out: mi_error_fun, arg: *mut c_void);
+    pub fn mi_register_error(fun: mi_error_fun, arg: *mut c_void);
 }
 
 /// An output callback. Must be thread-safe.
@@ -461,23 +526,102 @@ pub type mi_deferred_free_fun =
 
 /// Type of error callback functions. Must be thread-safe.
 ///
-/// - `err`: Error code (see [`mi_register_error`] for a list).
-/// - `arg`: Argument that was passed at registration to hold extra state.
+/// - `err`: Error code (`EAGAIN`, `EFAULT`, `ENOMEM`, `EOVERFLOW`, `EINVAL`).
+/// - `arg` Argument that was passed at registration to hold extra state.
 ///
 /// See [`mi_register_error`]
 pub type mi_error_fun = Option<unsafe extern "C" fn(code: c_int, arg: *mut c_void)>;
 
-/// Runtime options. All options are false by default.
+// -------------------------------------------------------------------------------------
+// Statistics
+// -------------------------------------------------------------------------------------
+
+extern "C" {
+    /// Print the main statistics.
+    ///
+    /// Ignores the passed in argument (should be null), and outputs to the
+    /// registered output function or stderr by default. Kept for backwards
+    /// compatibility.
+    ///
+    /// Most detailed when using a debug build.
+    pub fn mi_stats_print(out: *mut c_void);
+
+    /// Print the main statistics.
+    ///
+    /// Pass `None` for `out` to use the default. If `out` is provided, `arg` is
+    /// passed as its second parameter.
+    pub fn mi_stats_print_out(out: mi_output_fun, arg: *mut c_void);
+
+    /// Reset statistics.
+    ///
+    /// Note: This function is thread safe.
+    pub fn mi_stats_reset();
+
+    // NOTE: `mi_stats_merge` is declared upstream in v3.5.0 but has no
+    // implementation anymore; per-heap stats merge into their sub-process
+    // automatically. Use [`mi_stats_get_json`] for aggregated numbers.
+
+    /// Get the statistics for the current subprocess aggregated over all its
+    /// heaps as JSON.
+    ///
+    /// Returns a pointer to a freshly allocated buffer (to be freed with
+    /// [`mi_free`](crate::mi_free)) if `buf` is null, or writes into `buf` when
+    /// it points to a caller-provided buffer of `buf_size` bytes. Returns null
+    /// on failure.
+    pub fn mi_stats_get_json(buf_size: usize, buf: *mut c_char) -> *mut c_char;
+
+    /// Get the aggregated JSON statistics for a specific heap.
+    ///
+    /// Same buffer conventions as [`mi_stats_get_json`].
+    pub fn mi_heap_stats_get_json(
+        heap: *mut mi_heap_t,
+        buf_size: usize,
+        buf: *mut c_char,
+    ) -> *mut c_char;
+
+    /// Get the aggregated JSON statistics for a specific subprocess.
+    ///
+    /// Same buffer conventions as [`mi_stats_get_json`].
+    pub fn mi_subproc_stats_get_json(
+        subproc: mi_subproc_id_t,
+        buf_size: usize,
+        buf: *mut c_char,
+    ) -> *mut c_char;
+
+    /// Print statistics for a specific heap.
+    pub fn mi_heap_stats_print_out(heap: *mut mi_heap_t, out: mi_output_fun, arg: *mut c_void);
+
+    /// Print statistics for a specific subprocess.
+    pub fn mi_subproc_stats_print_out(
+        subproc: mi_subproc_id_t,
+        out: mi_output_fun,
+        arg: *mut c_void,
+    );
+
+    /// Print per-heap segregated statistics for a subprocess.
+    pub fn mi_subproc_heap_stats_print_out(
+        subproc: mi_subproc_id_t,
+        out: mi_output_fun,
+        arg: *mut c_void,
+    );
+
+    /// Print out heap statistics for this thread.
+    ///
+    /// Deprecated upstream; prefer [`mi_heap_stats_print_out`].
+    pub fn mi_thread_stats_print_out(out: mi_output_fun, arg: *mut c_void);
+}
+
+// -------------------------------------------------------------------------------------
+// Runtime options
+// -------------------------------------------------------------------------------------
+
+/// Runtime options. All options are numeric; boolean options take 0/1 values.
+///
+/// The constants below mirror the `mi_option_e` enum in `mimalloc.h` **in
+/// declaration order**; do not reorder them.
 pub type mi_option_t = c_int;
 
-#[cfg(feature = "arena")]
-/// Arena Id
-pub type mi_arena_id_t = c_int;
-
-// Note: mimalloc doc website seems to have the order of show_stats and
-// show_errors reversed as of 1.6.3, however what I have here is correct:
-// https://github.com/microsoft/mimalloc/issues/266#issuecomment-653822341
-
+// stable options
 /// Print error messages to `stderr`.
 pub const mi_option_show_errors: mi_option_t = 0;
 
@@ -487,100 +631,195 @@ pub const mi_option_show_stats: mi_option_t = 1;
 /// Print verbose messages to `stderr`.
 pub const mi_option_verbose: mi_option_t = 2;
 
-/// Option (experimental) eager commit entire segments.
-/// See mimalloc.h for details.
-pub const mi_option_eager_commit: mi_option_t = 3;
+// advanced options
+/// Deprecated in v3: eager commit of entire segments (kept for compatibility).
+pub const mi_option_deprecated_eager_commit: mi_option_t = 3;
 
-/// Option (experimental) eager commit arenas (0/1/2).
+/// Eager commit arenas? Use 2 to enable just on overcommit systems (=2).
 pub const mi_option_arena_eager_commit: mi_option_t = 4;
 
-/// Option (experimental) purge uses decommit instead of reset.
+/// Should a memory purge decommit? (=1). Set to 0 to use memory reset on a
+/// purge (instead of decommit).
 pub const mi_option_purge_decommits: mi_option_t = 5;
 
-/// ### The following options are experimental
-///
-/// Option (experimental) Use large OS pages (2MiB in size) if possible.
-///
-/// Use large OS pages (2MiB) when available; for some workloads this can
-/// significantly improve performance. Use mi_option_verbose to check if
-/// the large OS pages are enabled -- usually one needs to explicitly allow
-/// large OS pages (as on Windows and Linux). However, sometimes the OS is
-/// very slow to reserve contiguous physical memory for large OS pages so
-/// use with care on systems that can have fragmented memory (for that
-/// reason, we generally recommend to use mi_option_reserve_huge_os_pages
-/// instead whenever possible).
-pub const mi_option_large_os_pages: mi_option_t = 6;
+/// Allow use of large (2 or 4 MiB) OS pages, implies eager commit.
+pub const mi_option_allow_large_os_pages: mi_option_t = 6;
 
-/// Option (experimental) The number of huge OS pages (1GiB in size) to reserve at the start of the program.
-///
-/// This reserves the huge pages at startup and sometimes this can give a large (latency) performance
-/// improvement on big workloads. Usually it is better to not use MIMALLOC_LARGE_OS_PAGES in
-/// combination with this setting. Just like large OS pages, use with care as reserving contiguous
-/// physical memory can take a long time when memory is fragmented (but reserving the huge pages is
-/// done at startup only once). Note that we usually need to explicitly enable huge OS pages (as on
-/// Windows and Linux)). With huge OS pages, it may be beneficial to set the setting
-/// mi_option_eager_commit_delay=N (N is 1 by default) to delay the initial N segments (of 4MiB) of
-/// a thread to not allocate in the huge OS pages; this prevents threads that are short lived and
-/// allocate just a little to take up space in the huge OS page area (which cannot be reset).
+/// Reserve N huge OS pages (1GiB pages) at startup.
 pub const mi_option_reserve_huge_os_pages: mi_option_t = 7;
 
-/// Option (experimental) Reserve huge OS pages at node N.
-///
-/// The huge pages are usually allocated evenly among NUMA nodes.
-/// You can use mi_option_reserve_huge_os_pages_at=N where `N` is the numa node (starting at 0) to allocate all
-/// the huge pages at a specific numa node instead.
+/// Reserve huge OS pages at a specific NUMA node.
 pub const mi_option_reserve_huge_os_pages_at: mi_option_t = 8;
 
-/// Option (experimental) Reserve specified amount of OS memory at startup, e.g. "1g" or "512m".
+/// Reserve specified amount of OS memory in an arena at startup (value in KiB,
+/// see `mi_option_get_size`).
 pub const mi_option_reserve_os_memory: mi_option_t = 9;
 
-/// Option (experimental) the first N segments per thread are not eagerly committed (=1).
-pub const mi_option_eager_commit_delay: mi_option_t = 14;
+/// Deprecated in v3.
+pub const mi_option_deprecated_segment_cache: mi_option_t = 10;
 
-/// Option (experimental) memory purging is delayed by N milli seconds.
+/// Deprecated in v3.
+pub const mi_option_deprecated_page_reset: mi_option_t = 11;
+
+/// Deprecated in v3.
+pub const mi_option_deprecated_abandoned_page_purge: mi_option_t = 12;
+
+/// Deprecated in v3.
+pub const mi_option_deprecated_segment_reset: mi_option_t = 13;
+
+/// Deprecated in v3.
+pub const mi_option_deprecated_eager_commit_delay: mi_option_t = 14;
+
+/// Memory purging is delayed by N milliseconds (=10).
 pub const mi_option_purge_delay: mi_option_t = 15;
 
-/// Option (experimental) Pretend there are at most N NUMA nodes; Use 0 to use the actual detected NUMA nodes at runtime.
+/// Pretend there are at most N NUMA nodes (=0: use all detected nodes).
 pub const mi_option_use_numa_nodes: mi_option_t = 16;
 
-/// Option (experimental) If set to 1, do not use OS memory for allocation (but only pre-reserved arenas)
-pub const mi_option_limit_os_alloc: mi_option_t = 17;
+/// Do not use OS memory for allocation (but only programmatically reserved
+/// arenas).
+pub const mi_option_disallow_os_alloc: mi_option_t = 17;
 
-/// Option (experimental) OS tag to assign to mimalloc'd memory
+/// Tag used for OS logging (macOS only for now) (=100).
 pub const mi_option_os_tag: mi_option_t = 18;
 
-/// Option (experimental)
+/// Issue at most N error messages.
 pub const mi_option_max_errors: mi_option_t = 19;
 
-/// Option (experimental)
+/// Issue at most N warning messages.
 pub const mi_option_max_warnings: mi_option_t = 20;
 
-/// Option (experimental)
-pub const mi_option_max_segment_reclaim: mi_option_t = 21;
+/// Deprecated in v3.
+pub const mi_option_deprecated_max_segment_reclaim: mi_option_t = 21;
 
-/// Option (experimental) multiplier for purge delay in arenas.
+/// Release all memory on exit (sometimes used for dynamic unloading but can be
+/// unsafe).
+pub const mi_option_destroy_on_exit: mi_option_t = 22;
+
+/// Initial memory size for arena reservation (= 1 GiB on 64-bit; value in KiB).
+pub const mi_option_arena_reserve: mi_option_t = 23;
+
+/// Multiplier for `purge_delay` for the purging delay for arenas (=10).
 pub const mi_option_arena_purge_mult: mi_option_t = 24;
 
-/// Option (experimental) extend purge delay on repeated frees.
-pub const mi_option_purge_extend_delay: mi_option_t = 25;
+/// Deprecated in v3.
+pub const mi_option_deprecated_purge_extend_delay: mi_option_t = 25;
 
-/// Option (experimental) collect heaps every N generic allocations.
-pub const mi_option_generic_collect: mi_option_t = 36;
+/// Do not use arena's for allocation (except with specific arena ids).
+pub const mi_option_disallow_arena_alloc: mi_option_t = 26;
 
-/// Option (experimental) allow transparent huge pages.
-pub const mi_option_allow_thp: mi_option_t = 37;
+/// Retry on out-of-memory for N milliseconds (=400, Windows only).
+pub const mi_option_retry_on_oom: mi_option_t = 27;
 
-/// Last option.
-pub const _mi_option_last: mi_option_t = 38;
+/// Deprecated in v3.
+pub const mi_option_deprecated_visit_abandoned: mi_option_t = 28;
+
+/// Only used when building with `MI_GUARDED`: minimal rounded object size for
+/// guarded objects (=0).
+pub const mi_option_guarded_min: mi_option_t = 29;
+
+/// Only used when building with `MI_GUARDED`: maximal rounded object size for
+/// guarded objects (=0).
+pub const mi_option_guarded_max: mi_option_t = 30;
+
+/// Disregard minimal alignment requirement to always place guarded blocks
+/// exactly in front of a guard page (=0).
+pub const mi_option_guarded_precise: mi_option_t = 31;
+
+/// 1 out of N allocations in the min/max range will be guarded (=1000).
+pub const mi_option_guarded_sample_rate: mi_option_t = 32;
+
+/// Sample seed to allow (more) deterministic re-execution when a guard page is
+/// triggered (=0).
+pub const mi_option_guarded_sample_seed: mi_option_t = 33;
+
+/// Collect heaps every N generic allocation calls (=10000).
+pub const mi_option_generic_collect: mi_option_t = 34;
+
+/// Reclaim abandoned pages on a free (-1 disallows always, 0 allows if the
+/// page originated from the current heap, 1 allows always).
+pub const mi_option_page_reclaim_on_free: mi_option_t = 35;
+
+/// Retain N full (small) pages per size class (=2).
+pub const mi_option_page_full_retain: mi_option_t = 36;
+
+/// Max candidate pages to consider for allocation (=4).
+pub const mi_option_page_max_candidates: mi_option_t = 37;
+
+/// Max user space virtual address bits to consider (=48).
+pub const mi_option_max_vabits: mi_option_t = 38;
+
+/// Commit the full pagemap (to always catch invalid pointer uses) (=0).
+pub const mi_option_pagemap_commit: mi_option_t = 39;
+
+/// Commit page memory on demand.
+pub const mi_option_page_commit_on_demand: mi_option_t = 40;
+
+/// Don't reclaim pages of the same originating heap if we already own N pages
+/// (in that size class) (=-1 unlimited).
+pub const mi_option_page_max_reclaim: mi_option_t = 41;
+
+/// Don't reclaim pages across threads if we already own N pages (in that size
+/// class) (=16).
+pub const mi_option_page_cross_thread_max_reclaim: mi_option_t = 42;
+
+/// Allow transparent huge pages? (=1, on Android =0). Set to 0 to disable THP
+/// for the process.
+pub const mi_option_allow_thp: mi_option_t = 43;
+
+/// Set minimal purge size in KiB (=0, defaults to 64 or 2048 if THP enabled).
+pub const mi_option_minimal_purge_size: mi_option_t = 44;
+
+/// Maximal object size that can be allocated in an arena in KiB (=2 GiB on
+/// 64-bit).
+pub const mi_option_arena_max_object_size: mi_option_t = 45;
+
+/// Prefer NUMA-local arena allocation (experimental).
+pub const mi_option_arena_is_numa_local: mi_option_t = 46;
+
+/// One past the last option.
+pub const _mi_option_last: mi_option_t = 47;
+
+// legacy option names (kept so existing code keeps compiling against v3)
+/// Legacy alias for [`mi_option_deprecated_eager_commit`] (no-op in v3).
+pub const mi_option_eager_commit: mi_option_t = mi_option_deprecated_eager_commit;
+
+/// Legacy alias for [`mi_option_allow_large_os_pages`].
+pub const mi_option_large_os_pages: mi_option_t = mi_option_allow_large_os_pages;
+
+/// Legacy alias for [`mi_option_arena_eager_commit`].
+pub const mi_option_eager_region_commit: mi_option_t = mi_option_arena_eager_commit;
+
+/// Legacy alias for [`mi_option_purge_decommits`].
+pub const mi_option_reset_decommits: mi_option_t = mi_option_purge_decommits;
+
+/// Legacy alias for [`mi_option_purge_delay`].
+pub const mi_option_reset_delay: mi_option_t = mi_option_purge_delay;
+
+/// Legacy alias for [`mi_option_disallow_os_alloc`].
+pub const mi_option_limit_os_alloc: mi_option_t = mi_option_disallow_os_alloc;
+
+/// Legacy alias for [`mi_option_deprecated_eager_commit_delay`] (no-op in v3).
+pub const mi_option_eager_commit_delay: mi_option_t = mi_option_deprecated_eager_commit_delay;
+
+/// Legacy alias for [`mi_option_deprecated_purge_extend_delay`] (no-op in v3).
+pub const mi_option_purge_extend_delay: mi_option_t = mi_option_deprecated_purge_extend_delay;
 
 extern "C" {
-    // Note: mi_option_{enable,disable} aren't exposed because they're redundant
-    // and because of https://github.com/microsoft/mimalloc/issues/266.
-
     /// Returns true if the provided option is enabled.
     ///
     /// Note: this function is not thread safe.
     pub fn mi_option_is_enabled(option: mi_option_t) -> bool;
+
+    /// Enable the given (boolean) option.
+    ///
+    /// Note: this function is not thread safe.
+    pub fn mi_option_enable(option: mi_option_t);
+
+    /// Disable the given (boolean) option.
+    ///
+    /// Note: this function is not thread safe.
+    pub fn mi_option_disable(option: mi_option_t);
 
     /// Enable or disable the given option.
     ///
@@ -600,47 +839,41 @@ extern "C" {
     /// exist which take a numeric value, which is the intended use of this
     /// function.
     ///
-    /// These options are not exposed as constants for stability reasons,
-    /// however you can still use them as arguments to this and other
-    /// `mi_option_` functions if needed, see the mimalloc documentation for
-    /// details: https://microsoft.github.io/mimalloc/group__options.html
-    ///
     /// Note: this function is not thread safe.
     pub fn mi_option_get(option: mi_option_t) -> c_long;
 
+    /// Returns the option value clamped between `min` and `max` (inclusive).
+    ///
+    /// Note: this function is not thread safe.
+    pub fn mi_option_get_clamp(option: mi_option_t, min: c_long, max: c_long) -> c_long;
+
+    /// Returns the value of size-valued options converted to bytes (options
+    /// like [`mi_option_arena_reserve`] are stored internally in KiB).
+    ///
+    /// Note: this function is not thread safe.
+    pub fn mi_option_get_size(option: mi_option_t) -> usize;
+
     /// Set the option to the given value.
-    ///
-    /// The value of boolean options is 1 or 0, however experimental options
-    /// exist which take a numeric value, which is the intended use of this
-    /// function.
-    ///
-    /// These options are not exposed as constants for stability reasons,
-    /// however you can still use them as arguments to this and other
-    /// `mi_option_` functions if needed,
     ///
     /// Note: this function is not thread safe.
     pub fn mi_option_set(option: mi_option_t, value: c_long);
 
-    /// If the given option has not yet been initialized with [`mi_option_set`]
-    /// or [`mi_option_set_enabled`], sets the option to the given value. If it
-    /// has, this function does nothing.
-    ///
-    /// The value of boolean options is 1 or 0, however experimental options
-    /// exist which take a numeric value, which is the intended use of this
-    /// function.
-    ///
-    /// These options are not exposed as constants for stability reasons,
-    /// however you can still use them as arguments to this and other
-    /// `mi_option_` functions if needed.
+    /// If the given option has not yet been set explicitly, sets the option to
+    /// the given value. Otherwise does nothing.
     ///
     /// Note: this function is not thread safe.
     pub fn mi_option_set_default(option: mi_option_t, value: c_long);
 }
 
+// -------------------------------------------------------------------------------------
+// First-class heaps
+// -------------------------------------------------------------------------------------
+
 /// First-class heaps that can be destroyed in one go.
 ///
-/// Note: The pointers allocated out of a heap can be be freed using
-/// [`mi_free`](crate::mi_free) -- there is no `mi_heap_free`.
+/// In v3 heaps are *not* thread-local anymore: they can allocate from any
+/// thread (and blocks can be freed from any thread). Heaps keep allocations in
+/// separate pages from each other (but share the arenas and freed pages).
 ///
 /// # Example
 ///
@@ -656,15 +889,15 @@ extern "C" {
 ///     mi::mi_free(p);
 ///
 ///     // Clean up the heap. Note that pointers allocated from `h`
-///     // are *not* invalided by `mi_heap_delete`. You would have
+///     // are *not* invalidated by `mi_heap_delete`. You would have
 ///     // to use (the very dangerous) `mi_heap_destroy` for that
-///     // behavior
+///     // behavior.
 ///     mi::mi_heap_delete(h);
 /// }
 /// ```
 pub enum mi_heap_t {}
 
-/// An area of heap space contains blocks of a single size.
+/// An area of heap space containing blocks of a single size.
 ///
 /// The bytes in freed blocks are `committed - used`.
 #[repr(C)]
@@ -672,18 +905,18 @@ pub enum mi_heap_t {}
 pub struct mi_heap_area_t {
     /// Start of the area containing heap blocks.
     pub blocks: *mut c_void,
-    /// Bytes reserved for this area.
+    /// Bytes reserved for this area (virtual).
     pub reserved: usize,
-    /// Current committed bytes of this area.
+    /// Current committed bytes for this area.
     pub committed: usize,
-    /// Bytes in use by allocated blocks.
+    /// Number of allocated blocks in use.
     pub used: usize,
     /// Size in bytes of one block.
     pub block_size: usize,
     /// Size in bytes of a full block including padding and metadata.
     pub full_block_size: usize,
-    /// Heap tag associated with this area
-    pub heap_tag: i32,
+    /// Reserved for internal use (was `heap_tag` in v2).
+    pub reserved1: *mut c_void,
 }
 
 /// Visitor function passed to [`mi_heap_visit_blocks`]
@@ -703,17 +936,21 @@ pub type mi_block_visit_fun = Option<
     ) -> bool,
 >;
 
+/// Visitor function passed to [`mi_subproc_visit_heaps`].
+pub type mi_heap_visit_fun =
+    Option<unsafe extern "C" fn(heap: *mut mi_heap_t, arg: *mut c_void) -> bool>;
+
 extern "C" {
     /// Create a new heap that can be used for allocation.
     pub fn mi_heap_new() -> *mut mi_heap_t;
 
+    /// Create a new heap that only allocates in the specified arena.
+    pub fn mi_heap_new_in_arena(arena_id: mi_arena_id_t) -> *mut mi_heap_t;
+
     /// Delete a previously allocated heap.
     ///
     /// This will release resources and migrate any still allocated blocks in
-    /// this heap (efficienty) to the default heap.
-    ///
-    /// If `heap` is the default heap, the default heap is set to the backing
-    /// heap.
+    /// this heap (efficiently) back to the main heap.
     pub fn mi_heap_delete(heap: *mut mi_heap_t);
 
     /// Destroy a heap, freeing all its still allocated blocks.
@@ -721,59 +958,65 @@ extern "C" {
     /// Use with care as this will free all blocks still allocated in the heap.
     /// However, this can be a very efficient way to free all heap memory in one
     /// go.
-    ///
-    /// If `heap` is the default heap, the default heap is set to the backing
-    /// heap.
     pub fn mi_heap_destroy(heap: *mut mi_heap_t);
 
-    /// Set the default heap to use for [`mi_malloc`](crate::mi_malloc) et al.
-    ///
-    /// Returns the previous default heap.
-    pub fn mi_heap_set_default(heap: *mut mi_heap_t) -> *mut mi_heap_t;
-
-    /// Get the default heap that is used for [`mi_malloc`](crate::mi_malloc) et al.
-    pub fn mi_heap_get_default() -> *mut mi_heap_t;
-
-    /// Get the backing heap.
-    ///
-    /// The _backing_ heap is the initial default heap for a thread and always
-    /// available for allocations. It cannot be destroyed or deleted except by
-    /// exiting the thread.
-    pub fn mi_heap_get_backing() -> *mut mi_heap_t;
+    /// Pin allocations of a heap to a specific NUMA node.
+    pub fn mi_heap_set_numa_affinity(heap: *mut mi_heap_t, numa_node: c_int);
 
     /// Release outstanding resources in a specific heap.
     ///
     /// See also [`mi_collect`].
     pub fn mi_heap_collect(heap: *mut mi_heap_t, force: bool);
 
+    /// Return the main heap (that backs `mi_malloc` et al).
+    pub fn mi_heap_main() -> *mut mi_heap_t;
+
+    /// Return the heap that contains `p` (must be a heap block).
+    pub fn mi_heap_of(p: *const c_void) -> *mut mi_heap_t;
+
+    /// Does this heap contain a pointer to a previously allocated block?
+    ///
+    /// `p` must be a pointer to a previously allocated block (in any heap) --
+    /// it cannot be some random pointer!
+    pub fn mi_heap_contains(heap: *const mi_heap_t, p: *const c_void) -> bool;
+
+    /// Does *any* heap contain a pointer to a previously allocated block?
+    ///
+    /// `p` must be a pointer to a previously allocated block (or null).
+    pub fn mi_any_heap_contains(p: *const c_void) -> bool;
+
     /// Equivalent to [`mi_malloc`](crate::mi_malloc), but allocates out of the
-    /// specific heap instead of the default.
+    /// specific heap instead of the main one.
     pub fn mi_heap_malloc(heap: *mut mi_heap_t, size: usize) -> *mut c_void;
 
     /// Equivalent to [`mi_zalloc`](crate::mi_zalloc), but allocates out of the
-    /// specific heap instead of the default.
+    /// specific heap instead of the main one.
     pub fn mi_heap_zalloc(heap: *mut mi_heap_t, size: usize) -> *mut c_void;
 
     /// Equivalent to [`mi_calloc`], but allocates out of the specific heap
-    /// instead of the default.
+    /// instead of the main one.
     pub fn mi_heap_calloc(heap: *mut mi_heap_t, count: usize, size: usize) -> *mut c_void;
 
     /// Equivalent to [`mi_mallocn`], but allocates out of the specific heap
-    /// instead of the default.
+    /// instead of the main one.
     pub fn mi_heap_mallocn(heap: *mut mi_heap_t, count: usize, size: usize) -> *mut c_void;
 
     /// Equivalent to [`mi_malloc_small`], but allocates out of the specific
-    /// heap instead of the default.
+    /// heap instead of the main one.
     ///
     /// `size` must be smaller or equal to [`MI_SMALL_SIZE_MAX`].
     pub fn mi_heap_malloc_small(heap: *mut mi_heap_t, size: usize) -> *mut c_void;
 
+    /// Equivalent to [`mi_zalloc_small`], but allocates out of the specific
+    /// heap instead of the main one.
+    pub fn mi_heap_zalloc_small(heap: *mut mi_heap_t, size: usize) -> *mut c_void;
+
     /// Equivalent to [`mi_realloc`](crate::mi_realloc), but allocates out of
-    /// the specific heap instead of the default.
+    /// the specific heap instead of the main one.
     pub fn mi_heap_realloc(heap: *mut mi_heap_t, p: *mut c_void, newsize: usize) -> *mut c_void;
 
     /// Equivalent to [`mi_reallocn`], but allocates out of the specific heap
-    /// instead of the default.
+    /// instead of the main one.
     pub fn mi_heap_reallocn(
         heap: *mut mi_heap_t,
         p: *mut c_void,
@@ -782,19 +1025,19 @@ extern "C" {
     ) -> *mut c_void;
 
     /// Equivalent to [`mi_reallocf`], but allocates out of the specific heap
-    /// instead of the default.
+    /// instead of the main one.
     pub fn mi_heap_reallocf(heap: *mut mi_heap_t, p: *mut c_void, newsize: usize) -> *mut c_void;
 
     /// Equivalent to [`mi_strdup`], but allocates out of the specific heap
-    /// instead of the default.
+    /// instead of the main one.
     pub fn mi_heap_strdup(heap: *mut mi_heap_t, s: *const c_char) -> *mut c_char;
 
     /// Equivalent to [`mi_strndup`], but allocates out of the specific heap
-    /// instead of the default.
+    /// instead of the main one.
     pub fn mi_heap_strndup(heap: *mut mi_heap_t, s: *const c_char, n: usize) -> *mut c_char;
 
     /// Equivalent to [`mi_realpath`], but allocates out of the specific heap
-    /// instead of the default.
+    /// instead of the main one.
     pub fn mi_heap_realpath(
         heap: *mut mi_heap_t,
         fname: *const c_char,
@@ -802,7 +1045,7 @@ extern "C" {
     ) -> *mut c_char;
 
     /// Equivalent to [`mi_malloc_aligned`](crate::mi_malloc_aligned), but
-    /// allocates out of the specific heap instead of the default.
+    /// allocates out of the specific heap instead of the main one.
     pub fn mi_heap_malloc_aligned(
         heap: *mut mi_heap_t,
         size: usize,
@@ -810,7 +1053,7 @@ extern "C" {
     ) -> *mut c_void;
 
     /// Equivalent to [`mi_malloc_aligned_at`], but allocates out of the
-    /// specific heap instead of the default.
+    /// specific heap instead of the main one.
     pub fn mi_heap_malloc_aligned_at(
         heap: *mut mi_heap_t,
         size: usize,
@@ -819,7 +1062,7 @@ extern "C" {
     ) -> *mut c_void;
 
     /// Equivalent to [`mi_zalloc_aligned`](crate::mi_zalloc_aligned), but
-    /// allocates out of the specific heap instead of the default.
+    /// allocates out of the specific heap instead of the main one.
     pub fn mi_heap_zalloc_aligned(
         heap: *mut mi_heap_t,
         size: usize,
@@ -827,7 +1070,7 @@ extern "C" {
     ) -> *mut c_void;
 
     /// Equivalent to [`mi_zalloc_aligned_at`], but allocates out of the
-    /// specific heap instead of the default.
+    /// specific heap instead of the main one.
     pub fn mi_heap_zalloc_aligned_at(
         heap: *mut mi_heap_t,
         size: usize,
@@ -836,7 +1079,7 @@ extern "C" {
     ) -> *mut c_void;
 
     /// Equivalent to [`mi_calloc_aligned`], but allocates out of the specific
-    /// heap instead of the default.
+    /// heap instead of the main one.
     pub fn mi_heap_calloc_aligned(
         heap: *mut mi_heap_t,
         count: usize,
@@ -845,7 +1088,7 @@ extern "C" {
     ) -> *mut c_void;
 
     /// Equivalent to [`mi_calloc_aligned_at`], but allocates out of the
-    /// specific heap instead of the default.
+    /// specific heap instead of the main one.
     pub fn mi_heap_calloc_aligned_at(
         heap: *mut mi_heap_t,
         count: usize,
@@ -854,8 +1097,8 @@ extern "C" {
         offset: usize,
     ) -> *mut c_void;
 
-    /// Equivalent to [`mi_realloc_aligned`](crate::mi_realloc_aligned), but allocates out of the specific
-    /// heap instead of the default.
+    /// Equivalent to [`mi_realloc_aligned`](crate::mi_realloc_aligned), but
+    /// allocates out of the specific heap instead of the main one.
     pub fn mi_heap_realloc_aligned(
         heap: *mut mi_heap_t,
         p: *mut c_void,
@@ -864,7 +1107,7 @@ extern "C" {
     ) -> *mut c_void;
 
     /// Equivalent to [`mi_realloc_aligned_at`], but allocates out of the
-    /// specific heap instead of the default.
+    /// specific heap instead of the main one.
     pub fn mi_heap_realloc_aligned_at(
         heap: *mut mi_heap_t,
         p: *mut c_void,
@@ -874,11 +1117,11 @@ extern "C" {
     ) -> *mut c_void;
 
     /// Equivalent to [`mi_rezalloc`], but allocates out of the specific heap
-    /// instead of the default.
+    /// instead of the main one.
     pub fn mi_heap_rezalloc(heap: *mut mi_heap_t, p: *mut c_void, newsize: usize) -> *mut c_void;
 
     /// Equivalent to [`mi_recalloc`], but allocates out of the specific heap
-    /// instead of the default.
+    /// instead of the main one.
     pub fn mi_heap_recalloc(
         heap: *mut mi_heap_t,
         p: *mut c_void,
@@ -886,8 +1129,7 @@ extern "C" {
         size: usize,
     ) -> *mut c_void;
 
-    /// Equivalent to [`mi_rezalloc_aligned`], but allocates out of the specific
-    /// heap instead of the default.
+    /// Aligned version of [`mi_heap_rezalloc`].
     pub fn mi_heap_rezalloc_aligned(
         heap: *mut mi_heap_t,
         p: *mut c_void,
@@ -895,8 +1137,7 @@ extern "C" {
         alignment: usize,
     ) -> *mut c_void;
 
-    /// Equivalent to [`mi_rezalloc_aligned_at`], but allocates out of the
-    /// specific heap instead of the default.
+    /// Offset-aligned version of [`mi_heap_rezalloc`].
     pub fn mi_heap_rezalloc_aligned_at(
         heap: *mut mi_heap_t,
         p: *mut c_void,
@@ -905,8 +1146,7 @@ extern "C" {
         offset: usize,
     ) -> *mut c_void;
 
-    /// Equivalent to [`mi_recalloc_aligned`], but allocates out of the
-    /// specific heap instead of the default.
+    /// Aligned version of [`mi_heap_recalloc`].
     pub fn mi_heap_recalloc_aligned(
         heap: *mut mi_heap_t,
         p: *mut c_void,
@@ -915,8 +1155,7 @@ extern "C" {
         alignment: usize,
     ) -> *mut c_void;
 
-    /// Equivalent to [`mi_recalloc_aligned_at`], but allocates out of the
-    /// specific heap instead of the default.
+    /// Offset-aligned version of [`mi_heap_recalloc`].
     pub fn mi_heap_recalloc_aligned_at(
         heap: *mut mi_heap_t,
         p: *mut c_void,
@@ -926,42 +1165,9 @@ extern "C" {
         offset: usize,
     ) -> *mut c_void;
 
-    /// Does a heap contain a pointer to a previously allocated block?
-    ///
-    /// `p` must be a pointer to a previously allocated block (in any heap) -- it cannot be some
-    /// random pointer!
-    ///
-    /// Returns `true` if the block pointed to by `p` is in the `heap`.
-    ///
-    /// See [`mi_heap_check_owned`].
-    pub fn mi_heap_contains_block(heap: *mut mi_heap_t, p: *const c_void) -> bool;
-
-    /// Check safely if any pointer is part of a heap.
-    ///
-    /// `p` may be any pointer -- not required to be previously allocated by the
-    /// given heap or any other mimalloc heap. Returns `true` if `p` points to a
-    /// block in the given heap, false otherwise.
-    ///
-    /// Note: expensive function, linear in the pages in the heap.
-    ///
-    /// See [`mi_heap_contains_block`], [`mi_heap_get_default`], and
-    /// [`mi_is_in_heap_region`]
-    pub fn mi_heap_check_owned(heap: *mut mi_heap_t, p: *const c_void) -> bool;
-
-    /// Check safely if any pointer is part of the default heap of this thread.
-    ///
-    /// `p` may be any pointer -- not required to be previously allocated by the
-    /// default heap for this thread, or any other mimalloc heap. Returns `true`
-    /// if `p` points to a block in the default heap, false otherwise.
-    ///
-    /// Note: expensive function, linear in the pages in the heap.
-    ///
-    /// See [`mi_heap_contains_block`], [`mi_heap_get_default`]
-    pub fn mi_check_owned(p: *const c_void) -> bool;
-
     /// Visit all areas and blocks in `heap`.
     ///
-    /// If `visit_all_blocks` is false, the `visitor` is only called once for
+    /// If `visit_blocks` is false, the `visitor` is only called once for
     /// every heap area. If it's true, the `visitor` is also called for every
     /// allocated block inside every area (with `!block.is_null()`). Return
     /// `false` from the `visitor` to return early.
@@ -972,29 +1178,189 @@ extern "C" {
     ///
     /// Passing a `None` visitor is allowed, and is a no-op.
     pub fn mi_heap_visit_blocks(
-        heap: *const mi_heap_t,
-        visit_all_blocks: bool,
+        heap: *mut mi_heap_t,
+        visit_blocks: bool,
         visitor: mi_block_visit_fun,
         arg: *mut c_void,
     ) -> bool;
 
-    #[cfg(feature = "arena")]
-    /// Create a heap that only allocates in the specified arena
-    pub fn mi_heap_new_in_arena(arena_id: mi_arena_id_t) -> *mut mi_heap_t;
+    /// Visit abandoned areas and blocks in `heap` (from threads that died
+    /// while their pages were still in use by this heap).
+    pub fn mi_heap_visit_abandoned_blocks(
+        heap: *mut mi_heap_t,
+        visit_blocks: bool,
+        visitor: mi_block_visit_fun,
+        arg: *mut c_void,
+    ) -> bool;
 
-    #[cfg(feature = "arena")]
-    /// Reserve OS memory for use by mimalloc. Reserved areas are used
-    /// before allocating from the OS again. By reserving a large area upfront,
-    /// allocation can be more efficient, and can be better managed on systems
-    /// without `mmap`/`VirtualAlloc` (like WASM for example).
+    /// Check whether the page containing `p` is under-utilized.
     ///
-    /// - `size` The size to reserve.
-    /// - `commit` Commit the memory upfront.
-    /// - `allow_large` Allow large OS pages (2MiB) to be used?
-    /// - `exclusive` Only allow allocations if specifically for this arena.
-    /// - `arena_id` Pointer who's value will be set to the new arena_id if successful.
+    /// # Safety
+    /// Assumes the page belonging to `p` is only accessed by the calling thread.
+    pub fn mi_unsafe_heap_page_is_under_utilized(
+        heap: *mut mi_heap_t,
+        p: *mut c_void,
+        perc_threshold: usize,
+    ) -> bool;
+
+    /// Deprecated: use [`mi_any_heap_contains`] instead.
+    pub fn mi_check_owned(p: *const c_void) -> bool;
+}
+
+// -------------------------------------------------------------------------------------
+// Thread-local heaps ("theaps")
+//
+// A "theap" is a thread-local heap. This API is only provided for special
+// circumstances like runtimes that already have a thread-local context and can
+// store the theap there for (slightly) faster allocations. Theaps are
+// first-class, but can only allocate from the same thread that created it (or
+// the thread that installed it as the default).
+// -------------------------------------------------------------------------------------
+
+/// Thread-local heap. See the module docs on `mi_theap_*` functions.
+pub enum mi_theap_t {}
+
+extern "C" {
+    /// Return the thread-local heap belonging to `heap`.
+    pub fn mi_heap_theap(heap: *mut mi_heap_t) -> *mut mi_theap_t;
+
+    /// Make `theap` the default for the current thread; returns the previous
+    /// default. After this call `malloc` etc. allocate from `theap`.
+    pub fn mi_theap_set_default(theap: *mut mi_theap_t) -> *mut mi_theap_t;
+
+    /// Return the current default theap for this thread.
+    pub fn mi_theap_get_default() -> *mut mi_theap_t;
+
+    /// Release outstanding resources in a specific theap.
+    pub fn mi_theap_collect(theap: *mut mi_theap_t, force: bool);
+
+    /// Allocate `size` bytes out of `theap` (same-thread only).
+    pub fn mi_theap_malloc(theap: *mut mi_theap_t, size: usize) -> *mut c_void;
+
+    /// Allocate zero-initialized `size` bytes out of `theap` (same-thread only).
+    pub fn mi_theap_zalloc(theap: *mut mi_theap_t, size: usize) -> *mut c_void;
+
+    /// Allocate `count * size` zero-initialized bytes out of `theap`.
+    pub fn mi_theap_calloc(theap: *mut mi_theap_t, count: usize, size: usize) -> *mut c_void;
+
+    /// Allocate a small object out of `theap` (`size <= MI_SMALL_SIZE_MAX`).
+    pub fn mi_theap_malloc_small(theap: *mut mi_theap_t, size: usize) -> *mut c_void;
+
+    /// Allocate a small zero-initialized object out of `theap`.
+    pub fn mi_theap_zalloc_small(theap: *mut mi_theap_t, size: usize) -> *mut c_void;
+
+    /// Allocate `size` bytes aligned by `alignment` out of `theap`.
+    pub fn mi_theap_malloc_aligned(
+        theap: *mut mi_theap_t,
+        size: usize,
+        alignment: usize,
+    ) -> *mut c_void;
+
+    /// Allocate zero-initialized `size` bytes aligned by `alignment` out of `theap`.
+    pub fn mi_theap_zalloc_aligned(
+        theap: *mut mi_theap_t,
+        size: usize,
+        alignment: usize,
+    ) -> *mut c_void;
+
+    /// Re-allocate to `newsize` bytes out of `theap`.
     ///
-    /// Returns 0 if successful, and an error code otherwise (e.g. `ENOMEM`)
+    /// Note: `p` must have been allocated from the same theap.
+    pub fn mi_theap_realloc(theap: *mut mi_theap_t, p: *mut c_void, newsize: usize) -> *mut c_void;
+
+    /// Zero-initialized re-allocation out of `theap`.
+    pub fn mi_theap_rezalloc(theap: *mut mi_theap_t, p: *mut c_void, newsize: usize)
+        -> *mut c_void;
+
+    /// Set the guarded-object sample rate on a theap (requires a build with
+    /// `MI_GUARDED`). A rate of 0 disables guard pages, 1 guards every object.
+    /// A seed of 0 uses a random start point.
+    pub fn mi_theap_guarded_set_sample_rate(
+        theap: *mut mi_theap_t,
+        sample_rate: usize,
+        seed: usize,
+    );
+
+    /// Restrict guarded objects to objects with (rounded) sizes within
+    /// `[min, max]`.
+    pub fn mi_theap_guarded_set_size_bound(theap: *mut mi_theap_t, min: usize, max: usize);
+
+    /// Deprecated: visit areas/blocks of a theap; prefer [`mi_heap_visit_blocks`].
+    pub fn mi_theap_visit_blocks(
+        theap: *const mi_theap_t,
+        visit_blocks: bool,
+        visitor: mi_block_visit_fun,
+        arg: *mut c_void,
+    ) -> bool;
+}
+
+// -------------------------------------------------------------------------------------
+// Arenas
+// -------------------------------------------------------------------------------------
+
+/// Arena identifier. Opaque handle to a reserved memory arena.
+pub type mi_arena_id_t = *mut c_void;
+
+extern "C" {
+    /// Was mimalloc redirected by overriding malloc?
+    pub fn mi_is_redirected() -> bool;
+
+    /// Reserve `pages` huge OS pages (1 GiB each), evenly interleaved over
+    /// `numa_nodes` nodes, waiting at most `timeout_msecs`.
+    pub fn mi_reserve_huge_os_pages_interleave(
+        pages: usize,
+        numa_nodes: usize,
+        timeout_msecs: usize,
+    ) -> c_int;
+
+    /// Reserve `pages` huge OS pages at NUMA node `numa_node`.
+    pub fn mi_reserve_huge_os_pages_at(
+        pages: usize,
+        numa_node: c_int,
+        timeout_msecs: usize,
+    ) -> c_int;
+
+    /// Deprecated: use [`mi_reserve_huge_os_pages_at_ex`].
+    pub fn mi_reserve_huge_os_pages(
+        pages: usize,
+        max_secs: c_double,
+        pages_reserved: *mut usize,
+    ) -> c_int;
+
+    /// Reserve OS memory for use by mimalloc.
+    ///
+    /// Reserved areas are used before allocating from the OS again.
+    pub fn mi_reserve_os_memory(size: usize, commit: bool, allow_large: bool) -> c_int;
+
+    /// Manage a particular memory area for use by mimalloc.
+    ///
+    /// The area should already be allocated/available and its start & size
+    /// should be aligned to at least [`mi_arena_min_alignment`].
+    ///
+    /// # Safety
+    /// mimalloc will likely segfault when allocating from the arena if the
+    /// memory range is not valid or misaligned.
+    pub fn mi_manage_os_memory(
+        start: *mut c_void,
+        size: usize,
+        is_committed: bool,
+        is_pinned: bool,
+        is_zero: bool,
+        numa_node: c_int,
+    ) -> bool;
+
+    /// Reserve huge OS pages at a numa node, optionally as an exclusive arena,
+    /// returning the arena id.
+    pub fn mi_reserve_huge_os_pages_at_ex(
+        pages: usize,
+        numa_node: c_int,
+        timeout_msecs: usize,
+        exclusive: bool,
+        arena_id: *mut mi_arena_id_t,
+    ) -> c_int;
+
+    /// Reserve OS memory for use by mimalloc, optionally as an exclusive arena,
+    /// returning the arena id. Returns 0 on success.
     pub fn mi_reserve_os_memory_ex(
         size: usize,
         commit: bool,
@@ -1003,43 +1369,132 @@ extern "C" {
         arena_id: *mut mi_arena_id_t,
     ) -> c_int;
 
-    #[cfg(feature = "arena")]
-    /// Manage a particular memory area for use by mimalloc.
-    /// This is just like `mi_reserve_os_memory_ex` except that the area should already be
-    /// allocated in some manner and available for use my mimalloc.
+    /// Manage a particular memory area for use by mimalloc as an exclusive
+    /// arena, returning the arena id.
     ///
     /// # Safety
-    /// mimalloc will likely segfault when allocating from the arena if the arena `start` & `size`
-    /// aren't aligned with mimalloc's `MI_SEGMENT_ALIGN` (e.g. 32MB on x86_64 machines).
-    ///
-    /// - `start` Start of the memory area
-    /// - `size` The size of the memory area. Must be large than `MI_ARENA_BLOCK_SIZE` (e.g. 64MB
-    ///          on x86_64 machines).
-    /// - `commit` Set true if the memory range is already commited.
-    /// - `is_large` Set true if the memory range consists of large files, or if the memory should
-    ///              not be decommitted or protected (like rdma etc.).
-    /// - `is_zero` Set true if the memory range consists only of zeros.
-    /// - `numa_node` Possible associated numa node or `-1`.
-    /// - `exclusive` Only allow allocations if specifically for this arena.
-    /// - `arena_id` Pointer who's value will be set to the new arena_id if successful.
-    ///
-    /// Returns `true` if arena was successfully allocated
+    /// mimalloc will likely segfault when allocating from the arena if the
+    /// memory range is not valid or is not aligned with
+    /// [`mi_arena_min_alignment`].
     pub fn mi_manage_os_memory_ex(
-        start: *const c_void,
+        start: *mut c_void,
         size: usize,
         is_committed: bool,
-        is_large: bool,
+        is_pinned: bool,
         is_zero: bool,
         numa_node: c_int,
         exclusive: bool,
         arena_id: *mut mi_arena_id_t,
     ) -> bool;
+
+    /// Manage a particular memory area with a commit callback (very
+    /// experimental).
+    ///
+    /// # Safety
+    /// See `mi_manage_memory` in the mimalloc documentation; the commit
+    /// callback is invoked with raw page ranges of the managed area.
+    pub fn mi_manage_memory(
+        start: *mut c_void,
+        size: usize,
+        is_committed: bool,
+        is_pinned: bool,
+        is_zero: bool,
+        numa_node: c_int,
+        exclusive: bool,
+        commit_fun: mi_commit_fun,
+        commit_fun_arg: *mut c_void,
+        arena_id: *mut mi_arena_id_t,
+    ) -> bool;
+
+    /// Debug output of all arenas to stderr.
+    pub fn mi_debug_show_arenas();
+
+    /// Output of all arenas through an output function.
+    pub fn mi_arenas_print();
+
+    /// Minimum required alignment for user-managed arena memory.
+    pub fn mi_arena_min_alignment() -> usize;
+
+    /// Minimum size for a (user-managed) arena.
+    pub fn mi_arena_min_size() -> usize;
+
+    /// Maximum object size that can be allocated in an arena.
+    pub fn mi_arena_max_object_size() -> usize;
+
+    /// Return the memory area of `arena_id` and its size.
+    ///
+    /// # Safety
+    /// `arena_id` must refer to an existing arena.
+    pub fn mi_arena_area(arena_id: mi_arena_id_t, size: *mut usize) -> *mut c_void;
+
+    /// Does this arena contain a pointer to a previously allocated block?
+    pub fn mi_arena_contains(arena_id: mi_arena_id_t, p: *const c_void) -> bool;
+}
+
+/// Commit callback for [`mi_manage_memory`] (very experimental).
+pub type mi_commit_fun = Option<
+    unsafe extern "C" fn(
+        commit: bool,
+        start: *mut c_void,
+        size: usize,
+        is_zero: *mut bool,
+        user_arg: *mut c_void,
+    ) -> bool,
+>;
+
+// -------------------------------------------------------------------------------------
+// Subprocesses
+// -------------------------------------------------------------------------------------
+
+/// Identifier of a mimalloc sub-process whose memory arenas stay fully
+/// separated from the rest of the process (and get no inter-process
+/// reclamation).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct mi_subproc_id_t {
+    /// Internal opaque payload.
+    _mi_subproc_id: *mut c_void,
+}
+
+extern "C" {
+    /// Return the main sub-process identifier (of the whole program).
+    pub fn mi_subproc_main() -> mi_subproc_id_t;
+
+    /// Return the current sub-process identifier.
+    pub fn mi_subproc_current() -> mi_subproc_id_t;
+
+    /// Create a new sub-process.
+    pub fn mi_subproc_new() -> mi_subproc_id_t;
+
+    /// Destroy a previously created sub-process (not the main one).
+    pub fn mi_subproc_destroy(subproc: mi_subproc_id_t);
+
+    /// Add the current thread to a sub-process; call right after creating the
+    /// thread and before any allocation happened on it.
+    pub fn mi_subproc_add_current_thread(subproc: mi_subproc_id_t);
+
+    /// Visit all heaps of a sub-process.
+    ///
+    /// Returns `false` if visiting stopped early (via the visitor returning
+    /// `false`) or failed.
+    pub fn mi_subproc_visit_heaps(
+        subproc: mi_subproc_id_t,
+        visitor: mi_heap_visit_fun,
+        arg: *mut c_void,
+    ) -> bool;
+
+    /// Deprecated: use [`mi_is_in_heap_region`] replacement
+    /// [`mi_any_heap_contains`] where possible.
+    pub fn mi_is_in_heap_region(p: *const c_void) -> bool;
 }
 
 #[cfg(test)]
 mod tests {
+    // NOTE: avoid `crate::` paths here; ctest2 re-parses this file in a
+    // synthesized module tree where `crate::` cannot resolve. The core
+    // allocation functions live one module up (crate root).
+    use super::super::mi_malloc;
     use super::*;
-    use crate::mi_malloc;
 
     #[test]
     fn it_calculates_usable_size() {
@@ -1049,6 +1504,7 @@ mod tests {
             usable_size >= 32,
             "usable_size should at least equal to the allocated size"
         );
+        unsafe { super::super::mi_free(ptr as *mut c_void) };
     }
 
     #[test]
@@ -1067,5 +1523,72 @@ mod tests {
         assert_runtime_roundtrip(mi_option_show_errors);
         assert_runtime_roundtrip(mi_option_show_stats);
         assert_runtime_roundtrip(mi_option_verbose);
+    }
+
+    #[test]
+    fn option_indices_match_upstream_enum_order() {
+        assert_eq!(mi_option_generic_collect, 34);
+        assert_eq!(mi_option_allow_thp, 43);
+        assert_eq!(mi_option_page_full_retain, 36);
+        assert_eq!(_mi_option_last, 47);
+    }
+
+    #[test]
+    fn it_gets_version_string_shape() {
+        // v3.5.0 == 30500
+        assert_eq!(unsafe { mi_version() } as u32, 30_500);
+    }
+
+    #[test]
+    fn it_frees_with_size() {
+        let ptr = unsafe { mi_malloc(64) } as *mut u8;
+        assert!(!ptr.is_null());
+        unsafe {
+            mi_free_size(ptr as *mut c_void, 64);
+        }
+    }
+
+    #[test]
+    fn heap_lifecycle_works() {
+        unsafe {
+            let heap = mi_heap_new();
+            assert!(!heap.is_null());
+            let p = mi_heap_malloc(heap, 128);
+            assert!(!p.is_null());
+            assert!(mi_heap_contains(heap, p));
+            assert!(mi_any_heap_contains(p));
+            super::super::mi_free(p);
+            mi_heap_delete(heap);
+        }
+    }
+
+    #[test]
+    fn umalloc_returns_block_size() {
+        unsafe {
+            let mut block_size: usize = 0;
+            let p = mi_umalloc(100, &mut block_size);
+            assert!(!p.is_null());
+            assert!(block_size >= 100);
+            mi_ufree(p, core::ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn arena_helpers_report_sane_values() {
+        assert!(unsafe { mi_arena_min_alignment() } > 0);
+        assert!(unsafe { mi_arena_min_size() } > 0);
+        assert!(unsafe { mi_arena_max_object_size() } > 0);
+    }
+
+    #[test]
+    fn theap_default_roundtrip() {
+        unsafe {
+            let before = mi_theap_get_default();
+            assert!(!before.is_null());
+            // Setting the same default back keeps allocations working.
+            let prev = mi_theap_set_default(before);
+            assert!(!prev.is_null());
+            assert_eq!(mi_theap_get_default(), before);
+        }
     }
 }

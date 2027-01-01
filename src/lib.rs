@@ -1,9 +1,16 @@
 // Copyright 2019 Octavian Oncescu
 
 #![no_std]
+#![cfg_attr(
+    feature = "nightly_allocator_api",
+    feature(allocator_api),
+    feature(ptr_metadata)
+)]
 
-//! A drop-in global allocator wrapper around the [mimalloc](https://github.com/acking-you/mimalloc) allocator.
-//! This fork exposes tuning knobs for RSS behavior and tracks the mimalloc dev branch.
+//! A drop-in global allocator wrapper around the [mimalloc](https://github.com/microsoft/mimalloc) allocator (v3.5.0).
+//! This crate exposes mimalloc's tuning knobs, tracks upstream releases, and
+//! wraps the full v3 API surface: first-class heaps, thread-local theaps,
+//! arenas, sub-processes, JSON statistics and guarded allocations.
 //!
 //! ## Usage
 //! ```rust,ignore
@@ -16,7 +23,7 @@
 //! ## Usage with secure mode
 //! Using secure mode adds guard pages,
 //! randomized allocation, encrypted free lists, etc. The performance penalty is usually
-//! around 10% according to [mimalloc's](https://github.com/acking-you/mimalloc)
+//! around 10% according to [mimalloc's](https://github.com/microsoft/mimalloc)
 //! own benchmarks.
 //!
 //! To enable secure mode, put in `Cargo.toml`:
@@ -24,16 +31,56 @@
 //! [dependencies]
 //! better_mimalloc_rs = { version = "*", features = ["secure"] }
 //! ```
+//!
+//! ## Feature flags
+//!
+//! | Feature | Description |
+//! | :- | :- |
+//! | `extended` | Full v3.5.0 API: [`Heap`], [`Theap`], [`Subproc`], [`arena`], stats, options |
+//! | `config` | [`MiMallocConfig`] + compile-time `MIMALLOC_CFG_*` env knobs (implies `extended`) |
+//! | `arena` | Deprecated alias of `extended` (the v3 arena API is always included there) |
+//! | `nightly_allocator_api` | `core::alloc::Allocator` impl for `MiMalloc` (nightly only, implies `extended`) |
+//! | `secure`, `override`, `debug`, `debug_in_debug`, `local_dynamic_tls`, `no_thp`, `win_direct_tls` | Build-time mimalloc configuration |
 
+extern crate alloc;
 extern crate better_mimalloc_sys as ffi;
 
+#[cfg(feature = "extended")]
+pub mod arena;
 #[cfg(feature = "config")]
 pub mod config;
 #[cfg(feature = "extended")]
 mod extended;
+#[cfg(feature = "extended")]
+pub mod heap;
+#[cfg(feature = "extended")]
+pub mod stats;
+#[cfg(feature = "extended")]
+pub mod subproc;
+#[cfg(feature = "extended")]
+pub mod theap;
+
+#[cfg(feature = "nightly_allocator_api")]
+mod allocator_api;
 
 #[cfg(feature = "config")]
 pub use config::MiMallocConfig;
+
+// Option constants are re-exported at the crate root when `config` is enabled;
+// with plain `extended` they are available through `ffi::*`.
+#[cfg(feature = "config")]
+pub use config::option_from_name;
+#[cfg(feature = "config")]
+pub use ffi::mi_option_t as MiOption;
+
+#[cfg(feature = "extended")]
+pub use heap::Heap;
+#[cfg(feature = "extended")]
+pub use stats::{ProcessInfo, StatsError, StatsJson};
+#[cfg(feature = "extended")]
+pub use subproc::Subproc;
+#[cfg(feature = "extended")]
+pub use theap::Theap;
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::c_void;
@@ -51,14 +98,23 @@ use ffi::*;
 pub struct MiMalloc;
 
 impl MiMalloc {
-    /// Apply compile-time allocator configuration (if enabled).
+    /// Apply the compile-time allocator configuration collected by the build
+    /// script (all `MIMALLOC_CFG_*` environment variables).
+    ///
+    /// Requires the `config` feature; without it this is a no-op, so call sites
+    /// do not need feature gates. Call before the first allocation for
+    /// deterministic behavior — mimalloc reads most options lazily, so calling
+    /// this at the top of `main` is sufficient in practice.
     #[inline]
     pub fn init() {
         #[cfg(feature = "config")]
         crate::config::apply_build();
     }
 
-    /// Apply a custom runtime configuration (if enabled).
+    /// Apply a custom runtime configuration.
+    ///
+    /// Only available with the `config` feature (the config type itself
+    /// requires it).
     #[cfg(feature = "config")]
     #[inline]
     pub fn init_with(config: &MiMallocConfig) {

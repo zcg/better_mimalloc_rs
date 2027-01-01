@@ -1,11 +1,11 @@
 [package]
 name = "better_mimalloc_sys"
-version = "0.1.2"
+version = "0.2.0"
 authors = ["Octavian Oncescu <octavonce@gmail.com>"]
 edition = "2018"
 keywords = ["allocator", "encrypted-heap", "performance"]
 categories = ["memory-management", "api-bindings"]
-description = "Sys crate wrapping mimalloc (dev-branch fork for better_mimalloc_rs)"
+description = "Sys crate wrapping mimalloc v3.5.0 (for better_mimalloc_rs)"
 license = "MIT"
 links = "mimalloc"
 repository = "https://github.com/acking-you/better_mimalloc_rs"
@@ -35,9 +35,11 @@ debug = []
 debug_in_debug = []
 override = []
 extended = ["cty"]
+# Kept as an empty alias: the arena API is part of `extended` since v3.
 arena = []
 local_dynamic_tls = []
 no_thp = []
+win_direct_tls = []
 
 # Show `extended` on docs.rs since it's the full API surface.
 [package.metadata.docs.rs]

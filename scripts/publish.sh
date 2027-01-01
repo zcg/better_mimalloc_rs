@@ -43,6 +43,7 @@ rsync -a --delete \
   --exclude '.git' \
   --exclude 'target' \
   --exclude '.DS_Store' \
+  --exclude 'ref' \
   "$root/" "$tmp_dir/"
 
 python3 - "$version" "$tmp_dir" <<'PY'
